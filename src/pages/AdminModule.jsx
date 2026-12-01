@@ -304,7 +304,14 @@ export default function AdminModule() {
     vales: 0,
     ne: 0,
     abonos: 0,
+    embalaje: 0,
   });
+  const [packingRevisionsList, setPackingRevisionsList] = useState([]);
+  const [isPackingRevListOpen, setIsPackingRevListOpen] = useState(false);
+  const [notePackingRevisions, setNotePackingRevisions] = useState([]);
+  const [stagedPackingRevisions, setStagedPackingRevisions] = useState([]);
+  const [stagedInventoryOverrides, setStagedInventoryOverrides] = useState({});
+  const [zeroItemsConfirmNote, setZeroItemsConfirmNote] = useState(null);
   const [isPendingNotifOpen, setIsPendingNotifOpen] = useState(false);
   const pendingNotifRef = useRef(null);
   const [vales, setVales] = useState([]);
@@ -496,7 +503,8 @@ export default function AdminModule() {
   const [manualAbonoClientNotes, setManualAbonoClientNotes] = useState([]);
   const [manualAbonoSelections, setManualAbonoSelections] = useState({});
   const [manualAbonoClientCredit, setManualAbonoClientCredit] = useState(0);
-  const [manualAbonoHighAmountModal, setManualAbonoHighAmountModal] = useState(false);
+  const [manualAbonoHighAmountModal, setManualAbonoHighAmountModal] =
+    useState(false);
   const [historyDetailModal, setHistoryDetailModal] = useState(null);
   const [historyDeleteModal, setHistoryDeleteModal] = useState({
     open: false,
@@ -655,13 +663,16 @@ export default function AdminModule() {
       }
     }
   }, [activeTab]);
-  // --- EFECTO: LIMPIEZA AUTOMÁTICA EN SEGUNDO PLANO ---
-  // Se ejecuta silenciosamente al estar en la pestaña de quincena, sin importar la sub-vista
+  // --- EFECTO: LIMPIEZA AUTOMÁTICA SOLO CUANDO TODOS LOS SUPERIORES JERÁRQUICOS YA COBRARON LA NOTA ---
   useEffect(() => {
-    if (activeTab === 'quincena' && liquidatedNotesList.length > 0) {
+    if (
+      activeTab === 'quincena' &&
+      liquidatedNotesList.length > 0 &&
+      sellersList.length > 0
+    ) {
       cleanupFullyLiquidatedNotes(liquidatedNotesList);
     }
-  }, [activeTab, liquidatedNotesList]);
+  }, [activeTab, liquidatedNotesList, sellersList]);
   // --- A. FETCH GLOBAL SETTINGS (DINÁMICO) ---
   const fetchGlobalSettings = async () => {
     try {
@@ -1007,7 +1018,9 @@ export default function AdminModule() {
           const req = Number(item.quantity || 0);
           if (!liveP || avail < req) {
             insufficient.push(
-              `• ${item.description || liveP?.description || 'Producto'}: Disponible ${avail}, Solicitado ${req}`
+              `• ${
+                item.description || liveP?.description || 'Producto'
+              }: Disponible ${avail}, Solicitado ${req}`
             );
           }
         }
@@ -1062,6 +1075,13 @@ export default function AdminModule() {
         .from('order_items')
         .insert(detalles);
       if (itemsErr) throw itemsErr;
+      const { error: packCreateErr } = await supabase.rpc(
+        'sync_packing_order_changes',
+        { p_order_id: newNota.id }
+      );
+      if (packCreateErr) {
+        console.error('Error enviando N.E. creada a Embalaje:', packCreateErr);
+      }
 
       for (const item of neCart) {
         const { data: prodData } = await supabase
@@ -1329,7 +1349,10 @@ export default function AdminModule() {
 
   const revertHistoryRecordsInDB = async (records) => {
     for (const record of records) {
-      await supabase.from('order_payments').delete().eq('history_id', record.id);
+      await supabase
+        .from('order_payments')
+        .delete()
+        .eq('history_id', record.id);
       if (record.original_notif_id) {
         await supabase
           .from('order_payments')
@@ -1342,10 +1365,7 @@ export default function AdminModule() {
       for (const b of breakdown) {
         if (b?.vale_id) {
           await supabase.from('vales').delete().eq('id', b.vale_id);
-        } else if (
-          Number(b?.commission_discount_usd || 0) > 0 &&
-          b?.order_id
-        ) {
+        } else if (Number(b?.commission_discount_usd || 0) > 0 && b?.order_id) {
           let valeDelQuery = supabase
             .from('vales')
             .delete()
@@ -1380,15 +1400,15 @@ export default function AdminModule() {
           b.previous_special_discount_usd !== null
             ? Number(b.previous_special_discount_usd)
             : Number(ord.special_discount_usd || 0);
-        const baseTotal = Number(
-          ord.total_base_usd || b.total_base_usd || 0
-        );
+        const baseTotal = Number(ord.total_base_usd || b.total_base_usd || 0);
         const pct = getDiscountPercent(restoredDiscountKey);
         const restoredFinal =
           baseTotal > 0
             ? Math.max(
                 0,
-                Number((baseTotal * (1 - pct / 100) - restoredSpecial).toFixed(2))
+                Number(
+                  (baseTotal * (1 - pct / 100) - restoredSpecial).toFixed(2)
+                )
               )
             : Number(
                 b.previous_final_price_usd !== undefined
@@ -1467,9 +1487,14 @@ export default function AdminModule() {
         existingCount = existingOrders ? existingOrders.length : 0;
       }
       const hasCommissionVales = breakdown.some(
-        (b) => Boolean(b?.vale_id) || Number(b?.commission_discount_usd || 0) > 0
+        (b) =>
+          Boolean(b?.vale_id) || Number(b?.commission_discount_usd || 0) > 0
       );
-      if (existingCount > 0 || Number(item.credit_delta_usd || 0) !== 0 || hasCommissionVales) {
+      if (
+        existingCount > 0 ||
+        Number(item.credit_delta_usd || 0) !== 0 ||
+        hasCommissionVales
+      ) {
         setHistoryDeleteModal({
           open: true,
           mode: 'single',
@@ -1493,7 +1518,9 @@ export default function AdminModule() {
           .delete()
           .eq('id', item.id);
         if (error) throw error;
-        showToastSuccess('Registro y archivo adjunto eliminados del histórico.');
+        showToastSuccess(
+          'Registro y archivo adjunto eliminados del histórico.'
+        );
         await fetchIndependentPaymentsHistory();
       }
     } catch (err) {
@@ -1506,9 +1533,7 @@ export default function AdminModule() {
   const handleConfirmBulkDelete = async () => {
     try {
       setLoading(true);
-      let query = supabase
-        .from('payments_independent_history')
-        .select('*');
+      let query = supabase.from('payments_independent_history').select('*');
       if (bulkDeleteModal.mode === 'range') {
         if (!bulkDeleteModal.startDate || !bulkDeleteModal.endDate) {
           alert('Seleccione fechas de inicio y fin.');
@@ -1552,7 +1577,8 @@ export default function AdminModule() {
         (r) =>
           Array.isArray(r.notes_breakdown) &&
           r.notes_breakdown.some(
-            (b) => Boolean(b?.vale_id) || Number(b?.commission_discount_usd || 0) > 0
+            (b) =>
+              Boolean(b?.vale_id) || Number(b?.commission_discount_usd || 0) > 0
           )
       );
       if (existingCount > 0 || hasCreditDeltas || hasCommissionVales) {
@@ -1664,7 +1690,7 @@ export default function AdminModule() {
 
   const fetchPendingCounts = async () => {
     try {
-      const [valesRes, neRes, abonosRes] = await Promise.all([
+      const [valesRes, neRes, abonosRes, embRes] = await Promise.all([
         supabase
           .from('vales')
           .select('id', { count: 'exact', head: true })
@@ -1677,11 +1703,19 @@ export default function AdminModule() {
           .from('seller_payment_notifications')
           .select('id', { count: 'exact', head: true })
           .eq('status', 'pending'),
+        supabase
+          .from('packing_revision_requests')
+          .select('*')
+          .eq('status', 'pendiente')
+          .order('created_at', { ascending: false }),
       ]);
+      const embList = embRes.data || [];
+      setPackingRevisionsList(embList);
       setPendingCounts({
         vales: valesRes.count || 0,
         ne: neRes.count || 0,
         abonos: abonosRes.count || 0,
+        embalaje: embList.length,
       });
     } catch (err) {
       console.error('Error cargando conteo de pendientes:', err);
@@ -2172,7 +2206,8 @@ export default function AdminModule() {
     });
 
     const resolveOrderMode = (orderId, inlineOrder) => {
-      if (inlineOrder?.payment_discount) return String(inlineOrder.payment_discount);
+      if (inlineOrder?.payment_discount)
+        return String(inlineOrder.payment_discount);
       if (!orderId) return '53.38';
       const found =
         userNotes.find((o) => String(o.id) === String(orderId)) ||
@@ -2337,24 +2372,49 @@ export default function AdminModule() {
     setSettlementModalData(details);
   };
 
-  // --- D. FUNCIÓN AUXILIAR: IDENTIFICAR BENEFICIARIOS PENDIENTES ---
+  // --- D. FUNCIÓN AUXILIAR: IDENTIFICAR BENEFICIARIOS PENDIENTES (POR NOTA ESPECÍFICA EN hierarchy_settlement_backups) ---
   const getPendingHierarchicalBeneficiaries = async (orderId) => {
+    if (!sellersList || sellersList.length === 0) {
+      return ['Cargando jerarquía'];
+    }
+
     const { data: order } = await supabase
       .from('sales_orders')
       .select('*, seller:seller_id(id)')
       .eq('id', orderId)
       .single();
 
-    if (!order) return [];
+    if (!order) return ['Orden no encontrada'];
 
     const sellerId = order.seller_id || order.seller?.id;
     const pendingNames = [];
 
     const potentialParents = sellersList.filter((s) =>
-      ['supervisor', 'gerente', 'administrador'].includes(s.role)
+      ['supervisor', 'gerente', 'administrador'].includes(
+        String(s.role || '').toLowerCase()
+      )
+    );
+
+    if (potentialParents.length === 0) {
+      return ['Sin superiores cargados'];
+    }
+
+    // Consultar todos los respaldos de liquidación jerárquica ya pagados para ESTA nota específica
+    const { data: settledBackups, error: bkErr } = await supabase
+      .from('hierarchy_settlement_backups')
+      .select('parent_user_id')
+      .eq('subordinate_order_id', orderId);
+    if (bkErr) {
+      return ['Error consultando respaldos'];
+    }
+    const settledParentIds = new Set(
+      (settledBackups || []).map((b) => String(b.parent_user_id))
     );
 
     for (const parent of potentialParents) {
+      // Un usuario no cobra jerarquía sobre sus propias notas
+      if (String(parent.id) === String(sellerId)) continue;
+
       const config = hierarchyConfigsMap[parent.id];
       const specificAssign = hierarchyAssignmentsList.find(
         (a) =>
@@ -2363,7 +2423,9 @@ export default function AdminModule() {
       );
 
       let isBeneficiary = false;
-      if (specificAssign) isBeneficiary = true;
+      if (specificAssign && !specificAssign.is_exception) {
+        isBeneficiary = true;
+      }
       if (config && config.is_global) {
         const isException = hierarchyAssignmentsList.find(
           (a) =>
@@ -2374,19 +2436,8 @@ export default function AdminModule() {
         if (!isException) isBeneficiary = true;
       }
 
-      if (isBeneficiary) {
-        const { data: existingInvoice } = await supabase
-          .from('settlement_invoices')
-          .select('id')
-          .eq('user_id', parent.id)
-          .eq('month', selectedMonth)
-          .eq('year', selectedYear)
-          .eq('cycle', selectedCycle)
-          .maybeSingle();
-
-        if (!existingInvoice) {
-          pendingNames.push(parent.full_name);
-        }
+      if (isBeneficiary && !settledParentIds.has(String(parent.id))) {
+        pendingNames.push(parent.full_name);
       }
     }
 
@@ -3300,7 +3351,10 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     const totalAsignado = Number(
       notesList
         .filter((item) => item.selected !== false)
-        .reduce((acc, item) => acc + Number(parseFloat(item.applied_amount_usd) || 0), 0)
+        .reduce(
+          (acc, item) => acc + Number(parseFloat(item.applied_amount_usd) || 0),
+          0
+        )
         .toFixed(2)
     );
     const saldoRestanteCliente = Math.max(
@@ -3332,7 +3386,10 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           otherAssigned += Number(parseFloat(n.applied_amount_usd) || 0);
         }
       });
-      const maxPool = Math.max(0, Number((totalDisponible - otherAssigned).toFixed(2)));
+      const maxPool = Math.max(
+        0,
+        Number((totalDisponible - otherAssigned).toFixed(2))
+      );
 
       if (field === 'selected') {
         target.selected = Boolean(value);
@@ -3385,7 +3442,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           const numVal = parseFloat(value);
           if (!isNaN(numVal) && numVal >= 0) {
             const maxAllowed = Math.min(preview.newDebt, maxPool);
-            const finalVal = numVal > maxAllowed ? maxAllowed.toFixed(2) : value;
+            const finalVal =
+              numVal > maxAllowed ? maxAllowed.toFixed(2) : value;
             target.applied_amount_usd = finalVal;
             target.pay_full_debt =
               (parseFloat(finalVal) || 0) >= preview.newDebt - 0.009 &&
@@ -3394,9 +3452,15 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         }
       } else if (field === 'use_commission_discount') {
         if (value) {
-          const appliedCash = Number(parseFloat(target.applied_amount_usd) || 0);
-          const missing = Math.max(0, Number((preview.newDebt - appliedCash).toFixed(2)));
-          target.commission_discount_usd = missing > 0 ? missing.toFixed(2) : '0.00';
+          const appliedCash = Number(
+            parseFloat(target.applied_amount_usd) || 0
+          );
+          const missing = Math.max(
+            0,
+            Number((preview.newDebt - appliedCash).toFixed(2))
+          );
+          target.commission_discount_usd =
+            missing > 0 ? missing.toFixed(2) : '0.00';
         } else {
           target.commission_discount_usd = '';
         }
@@ -3404,9 +3468,15 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         if (value !== '') {
           const numVal = parseFloat(value);
           if (!isNaN(numVal) && numVal >= 0) {
-            const appliedCash = Number(parseFloat(target.applied_amount_usd) || 0);
-            const maxMissing = Math.max(0, Number((preview.newDebt - appliedCash).toFixed(2)));
-            target.commission_discount_usd = numVal > maxMissing ? maxMissing.toFixed(2) : value;
+            const appliedCash = Number(
+              parseFloat(target.applied_amount_usd) || 0
+            );
+            const maxMissing = Math.max(
+              0,
+              Number((preview.newDebt - appliedCash).toFixed(2))
+            );
+            target.commission_discount_usd =
+              numVal > maxMissing ? maxMissing.toFixed(2) : value;
           }
         }
       } else {
@@ -3422,9 +3492,15 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           }
         }
         if (target.use_commission_discount) {
-          const appliedCash = Number(parseFloat(target.applied_amount_usd) || 0);
-          const missing = Math.max(0, Number((preview.newDebt - appliedCash).toFixed(2)));
-          target.commission_discount_usd = missing > 0 ? missing.toFixed(2) : '0.00';
+          const appliedCash = Number(
+            parseFloat(target.applied_amount_usd) || 0
+          );
+          const missing = Math.max(
+            0,
+            Number((preview.newDebt - appliedCash).toFixed(2))
+          );
+          target.commission_discount_usd =
+            missing > 0 ? missing.toFixed(2) : '0.00';
         }
       }
 
@@ -3438,7 +3514,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           0,
           Number((preview.newDebt - appliedCash).toFixed(2))
         );
-        target.commission_discount_usd = missing > 0 ? missing.toFixed(2) : '0.00';
+        target.commission_discount_usd =
+          missing > 0 ? missing.toFixed(2) : '0.00';
       }
 
       const updated = [...prev];
@@ -3558,7 +3635,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       const finalBreakdown = [];
       for (const item of notifReviewNotes) {
         if (item.selected === false) continue;
-        const applied = Number((parseFloat(item.applied_amount_usd) || 0).toFixed(2));
+        const applied = Number(
+          (parseFloat(item.applied_amount_usd) || 0).toFixed(2)
+        );
         const commDisc = item.use_commission_discount
           ? Number((parseFloat(item.commission_discount_usd) || 0).toFixed(2))
           : 0;
@@ -3574,14 +3653,16 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           alert(
             `La suma de abono + descuento de comisión para la N.E. #${
               item.transaction_number
-            } ($${(applied + commDisc).toFixed(2)}) supera su deuda actual ($${preview.newDebt.toFixed(
+            } ($${(applied + commDisc).toFixed(
               2
-            )}).`
+            )}) supera su deuda actual ($${preview.newDebt.toFixed(2)}).`
           );
           setLoading(false);
           return;
         }
-        const newTotalPaid = Number((preview.paid + applied + commDisc).toFixed(2));
+        const newTotalPaid = Number(
+          (preview.paid + applied + commDisc).toFixed(2)
+        );
         const newBalance = Math.max(
           0,
           Number((preview.newFinal - newTotalPaid).toFixed(2))
@@ -3622,7 +3703,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       }
 
       if (finalBreakdown.length === 0) {
-        alert('Debe haber al menos una nota con monto mayor a $0.00 para aprobar.');
+        alert(
+          'Debe haber al menos una nota con monto mayor a $0.00 para aprobar.'
+        );
         setLoading(false);
         return;
       }
@@ -3637,7 +3720,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       const foliosSummary = finalBreakdown
         .map((b) => b.transaction_number || 'S/N')
         .join(', ');
-      const creditDelta = Number((saldoRestanteCliente - saldoAnterior).toFixed(2));
+      const creditDelta = Number(
+        (saldoRestanteCliente - saldoAnterior).toFixed(2)
+      );
 
       const { data: insertedHist, error: histErr } = await supabase
         .from('payments_independent_history')
@@ -3680,44 +3765,49 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
 
       for (const b of finalBreakdown) {
         if (b.applied_amount_usd > 0) {
-          const { error: payErr } = await supabase.from('order_payments').insert([
-            {
-              order_id: b.order_id,
-              history_id: insertedHist?.id || null,
-              notif_id: notif.id,
-              payment_date: notif.payment_date || getLocalTodayDate(),
-              amount_usd: b.applied_amount_usd,
-              exchange_rate:
-                notif.exchange_rate !== undefined && notif.exchange_rate !== null
-                  ? Number(notif.exchange_rate)
-                  : null,
-              amount_bs:
-                notif.amount_bs !== undefined && notif.amount_bs !== null
-                  ? Number(notif.amount_bs)
-                  : null,
-              origin_bank: notif.origin_bank || null,
-              destination_bank: notif.destination_bank || null,
-              payment_method: notif.payment_method || 'Pago Móvil',
-              reference_number: refNum || 'Aprobado de Notif.',
-              created_by: userData?.user?.id,
-            },
-          ]);
+          const { error: payErr } = await supabase
+            .from('order_payments')
+            .insert([
+              {
+                order_id: b.order_id,
+                history_id: insertedHist?.id || null,
+                notif_id: notif.id,
+                payment_date: notif.payment_date || getLocalTodayDate(),
+                amount_usd: b.applied_amount_usd,
+                exchange_rate:
+                  notif.exchange_rate !== undefined &&
+                  notif.exchange_rate !== null
+                    ? Number(notif.exchange_rate)
+                    : null,
+                amount_bs:
+                  notif.amount_bs !== undefined && notif.amount_bs !== null
+                    ? Number(notif.amount_bs)
+                    : null,
+                origin_bank: notif.origin_bank || null,
+                destination_bank: notif.destination_bank || null,
+                payment_method: notif.payment_method || 'Pago Móvil',
+                reference_number: refNum || 'Aprobado de Notif.',
+                created_by: userData?.user?.id,
+              },
+            ]);
           if (payErr) throw payErr;
         }
         if (b.commission_discount_usd > 0) {
-          const { error: commPayErr } = await supabase.from('order_payments').insert([
-            {
-              order_id: b.order_id,
-              history_id: insertedHist?.id || null,
-              notif_id: notif.id,
-              payment_date:
-                notif.payment_date || new Date().toISOString().split('T')[0],
-              amount_usd: b.commission_discount_usd,
-              payment_method: 'Descuento Comisión Vendedor',
-              reference_number: `DESC-NE-${b.transaction_number}`,
-              created_by: userData?.user?.id,
-            },
-          ]);
+          const { error: commPayErr } = await supabase
+            .from('order_payments')
+            .insert([
+              {
+                order_id: b.order_id,
+                history_id: insertedHist?.id || null,
+                notif_id: notif.id,
+                payment_date:
+                  notif.payment_date || new Date().toISOString().split('T')[0],
+                amount_usd: b.commission_discount_usd,
+                payment_method: 'Descuento Comisión Vendedor',
+                reference_number: `DESC-NE-${b.transaction_number}`,
+                created_by: userData?.user?.id,
+              },
+            ]);
           if (commPayErr) throw commPayErr;
           if (b.seller_id) {
             const { data: createdVale, error: valeErr } = await supabase
@@ -3776,8 +3866,12 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           payment_date: notif.payment_date,
           payment_method: metodo,
           amount_usd: montoNum,
-          exchange_rate: isBsMethod ? Number(parseFloat(notif.exchange_rate) || 0) : null,
-          amount_bs: isBsMethod ? Number(parseFloat(notif.amount_bs) || 0) : null,
+          exchange_rate: isBsMethod
+            ? Number(parseFloat(notif.exchange_rate) || 0)
+            : null,
+          amount_bs: isBsMethod
+            ? Number(parseFloat(notif.amount_bs) || 0)
+            : null,
           origin_bank: isBsMethod ? notif.origin_bank || null : null,
           destination_bank: isBsMethod ? notif.destination_bank || null : null,
           reference_number: refNum,
@@ -3817,9 +3911,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       }
 
       showToastSuccess(
-        `Abono de $${montoNum.toFixed(
-          2
-        )} aprobado (${finalBreakdown.length} N.E.) y archivado en histórico.`
+        `Abono de $${montoNum.toFixed(2)} aprobado (${
+          finalBreakdown.length
+        } N.E.) y archivado en histórico.`
       );
       setViewNotifModalData(null);
       setNotifReviewNotes([]);
@@ -3977,53 +4071,60 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           );
         })
         .map((item) => {
-        const liveOrd = ordersMap[item.order_id] || notif.order || {};
-        const prevDiscountKey = String(
-          liveOrd.payment_discount || item.original_payment_discount || '53.38'
-        );
-        const proposedDiscountKey = String(
-          item.proposed_payment_discount || prevDiscountKey
-        );
-        const prevSpecial = Number(
-          liveOrd.special_discount_usd !== undefined
-            ? liveOrd.special_discount_usd
-            : item.previous_special_discount_usd || 0
-        );
-        return {
-          selected: true,
-          order_id: item.order_id,
-          seller_id: liveOrd.seller_id || notif.seller_id || null,
-          transaction_number:
-            liveOrd.transaction_number || item.transaction_number || 'S/N',
-          total_base_usd: Number(
-            liveOrd.total_base_usd || item.total_base_usd || 0
-          ),
-          previous_payment_discount: prevDiscountKey,
-          applied_payment_discount: proposedDiscountKey,
-          previous_special_discount_usd: prevSpecial,
-          applied_special_discount_usd: String(prevSpecial),
-          previous_discount_amount_usd: Number(liveOrd.discount_amount_usd || 0),
-          previous_final_price_usd: Number(
-            liveOrd.final_price_usd || item.previous_final_price_usd || 0
-          ),
-          previous_total_paid_usd: Number(
-            liveOrd.total_paid_usd || item.previous_total_paid_usd || 0
-          ),
-          previous_balance_due_usd: Number(
-            liveOrd.balance_due_usd || item.previous_balance_due_usd || 0
-          ),
-          previous_payment_status: liveOrd.payment_status || 'pendiente',
-          applied_amount_usd: String(
-            Number(item.applied_amount_usd || 0).toFixed(2)
-          ),
-          pay_full_debt: Boolean(item.pay_full_debt),
-          use_commission_discount: Boolean(item.use_commission_discount && Number(item.commission_discount_usd || 0) > 0),
-          commission_discount_usd:
-            Number(item.commission_discount_usd || 0) > 0
-              ? Number(item.commission_discount_usd).toFixed(2)
-              : '',
-        };
-      });
+          const liveOrd = ordersMap[item.order_id] || notif.order || {};
+          const prevDiscountKey = String(
+            liveOrd.payment_discount ||
+              item.original_payment_discount ||
+              '53.38'
+          );
+          const proposedDiscountKey = String(
+            item.proposed_payment_discount || prevDiscountKey
+          );
+          const prevSpecial = Number(
+            liveOrd.special_discount_usd !== undefined
+              ? liveOrd.special_discount_usd
+              : item.previous_special_discount_usd || 0
+          );
+          return {
+            selected: true,
+            order_id: item.order_id,
+            seller_id: liveOrd.seller_id || notif.seller_id || null,
+            transaction_number:
+              liveOrd.transaction_number || item.transaction_number || 'S/N',
+            total_base_usd: Number(
+              liveOrd.total_base_usd || item.total_base_usd || 0
+            ),
+            previous_payment_discount: prevDiscountKey,
+            applied_payment_discount: proposedDiscountKey,
+            previous_special_discount_usd: prevSpecial,
+            applied_special_discount_usd: String(prevSpecial),
+            previous_discount_amount_usd: Number(
+              liveOrd.discount_amount_usd || 0
+            ),
+            previous_final_price_usd: Number(
+              liveOrd.final_price_usd || item.previous_final_price_usd || 0
+            ),
+            previous_total_paid_usd: Number(
+              liveOrd.total_paid_usd || item.previous_total_paid_usd || 0
+            ),
+            previous_balance_due_usd: Number(
+              liveOrd.balance_due_usd || item.previous_balance_due_usd || 0
+            ),
+            previous_payment_status: liveOrd.payment_status || 'pendiente',
+            applied_amount_usd: String(
+              Number(item.applied_amount_usd || 0).toFixed(2)
+            ),
+            pay_full_debt: Boolean(item.pay_full_debt),
+            use_commission_discount: Boolean(
+              item.use_commission_discount &&
+                Number(item.commission_discount_usd || 0) > 0
+            ),
+            commission_discount_usd:
+              Number(item.commission_discount_usd || 0) > 0
+                ? Number(item.commission_discount_usd).toFixed(2)
+                : '',
+          };
+        });
 
       allClientOpenOrders.forEach((ord) => {
         if (!rawMap[ord.id]) {
@@ -4162,7 +4263,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
   };
 
   const getManualAbonoSummary = () => {
-    const saldoAnterior = Number(Number(manualAbonoClientCredit || 0).toFixed(2));
+    const saldoAnterior = Number(
+      Number(manualAbonoClientCredit || 0).toFixed(2)
+    );
     const abonoActual = Number(
       (parseFloat(manualAbonoForm.amount_usd) || 0).toFixed(2)
     );
@@ -4248,7 +4351,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           const numVal = parseFloat(value);
           if (!isNaN(numVal) && numVal >= 0) {
             const maxAllowed = Math.min(preview.newDebt, maxPool);
-            const finalVal = numVal > maxAllowed ? maxAllowed.toFixed(2) : value;
+            const finalVal =
+              numVal > maxAllowed ? maxAllowed.toFixed(2) : value;
             updated.applied_amount_usd = finalVal;
             updated.pay_full_debt =
               (parseFloat(finalVal) || 0) >= preview.newDebt - 0.009 &&
@@ -4258,9 +4362,15 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       } else if (field === 'use_commission_discount') {
         updated.selected = true;
         if (value) {
-          const appliedCash = Number(parseFloat(updated.applied_amount_usd) || 0);
-          const missing = Math.max(0, Number((preview.newDebt - appliedCash).toFixed(2)));
-          updated.commission_discount_usd = missing > 0 ? missing.toFixed(2) : '0.00';
+          const appliedCash = Number(
+            parseFloat(updated.applied_amount_usd) || 0
+          );
+          const missing = Math.max(
+            0,
+            Number((preview.newDebt - appliedCash).toFixed(2))
+          );
+          updated.commission_discount_usd =
+            missing > 0 ? missing.toFixed(2) : '0.00';
         } else {
           updated.commission_discount_usd = '';
         }
@@ -4270,9 +4380,15 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         if (value !== '') {
           const numVal = parseFloat(value);
           if (!isNaN(numVal) && numVal >= 0) {
-            const appliedCash = Number(parseFloat(updated.applied_amount_usd) || 0);
-            const maxMissing = Math.max(0, Number((preview.newDebt - appliedCash).toFixed(2)));
-            updated.commission_discount_usd = numVal > maxMissing ? maxMissing.toFixed(2) : value;
+            const appliedCash = Number(
+              parseFloat(updated.applied_amount_usd) || 0
+            );
+            const maxMissing = Math.max(
+              0,
+              Number((preview.newDebt - appliedCash).toFixed(2))
+            );
+            updated.commission_discount_usd =
+              numVal > maxMissing ? maxMissing.toFixed(2) : value;
           }
         }
       } else if (updated.selected) {
@@ -4283,13 +4399,20 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           const numVal = parseFloat(updated.applied_amount_usd) || 0;
           const maxAllowed = Math.min(preview.newDebt, maxPool);
           if (numVal > maxAllowed) {
-            updated.applied_amount_usd = maxAllowed > 0 ? maxAllowed.toFixed(2) : '';
+            updated.applied_amount_usd =
+              maxAllowed > 0 ? maxAllowed.toFixed(2) : '';
           }
         }
         if (updated.use_commission_discount) {
-          const appliedCash = Number(parseFloat(updated.applied_amount_usd) || 0);
-          const missing = Math.max(0, Number((preview.newDebt - appliedCash).toFixed(2)));
-          updated.commission_discount_usd = missing > 0 ? missing.toFixed(2) : '0.00';
+          const appliedCash = Number(
+            parseFloat(updated.applied_amount_usd) || 0
+          );
+          const missing = Math.max(
+            0,
+            Number((preview.newDebt - appliedCash).toFixed(2))
+          );
+          updated.commission_discount_usd =
+            missing > 0 ? missing.toFixed(2) : '0.00';
         }
       }
 
@@ -4303,7 +4426,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           0,
           Number((preview.newDebt - appliedCash).toFixed(2))
         );
-        updated.commission_discount_usd = missing > 0 ? missing.toFixed(2) : '0.00';
+        updated.commission_discount_usd =
+          missing > 0 ? missing.toFixed(2) : '0.00';
       }
 
       return { ...prev, [nota.id]: updated };
@@ -4328,7 +4452,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     for (const nota of manualAbonoClientNotes) {
       const sel = manualAbonoSelections[nota.id];
       if (!sel?.selected) continue;
-      const applied = Number((parseFloat(sel.applied_amount_usd) || 0).toFixed(2));
+      const applied = Number(
+        (parseFloat(sel.applied_amount_usd) || 0).toFixed(2)
+      );
       const commDisc = sel.use_commission_discount
         ? Number((parseFloat(sel.commission_discount_usd) || 0).toFixed(2))
         : 0;
@@ -4349,13 +4475,15 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         alert(
           `La suma de abono + descuento de comisión para la N.E. #${
             nota.transaction_number
-          } ($${(applied + commDisc).toFixed(2)}) supera su deuda ($${preview.newDebt.toFixed(
+          } ($${(applied + commDisc).toFixed(
             2
-          )}).`
+          )}) supera su deuda ($${preview.newDebt.toFixed(2)}).`
         );
         return;
       }
-      const newTotalPaid = Number((preview.paid + applied + commDisc).toFixed(2));
+      const newTotalPaid = Number(
+        (preview.paid + applied + commDisc).toFixed(2)
+      );
       const newBalance = Math.max(
         0,
         Number((preview.newFinal - newTotalPaid).toFixed(2))
@@ -4367,7 +4495,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         transaction_number: nota.transaction_number,
         total_base_usd: preview.base,
         previous_payment_discount: String(nota.payment_discount || '53.38'),
-        applied_payment_discount: String(sel.applied_payment_discount || '53.38'),
+        applied_payment_discount: String(
+          sel.applied_payment_discount || '53.38'
+        ),
         previous_special_discount_usd: Number(nota.special_discount_usd || 0),
         applied_special_discount_usd: preview.special,
         previous_discount_amount_usd: Number(nota.discount_amount_usd || 0),
@@ -4536,51 +4666,55 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
 
       for (const b of finalBreakdown) {
         if (b.applied_amount_usd > 0) {
-          const { error: payErr } = await supabase.from('order_payments').insert([
-            {
-              order_id: b.order_id,
-              history_id: insertedHist?.id || null,
-              payment_date: manualAbonoForm.payment_date,
-              amount_usd: b.applied_amount_usd,
-              exchange_rate:
-                manualAbonoForm.payment_method === 'Pago Móvil' ||
-                manualAbonoForm.payment_method === 'Transferencia Bs'
-                  ? Number(parseFloat(manualAbonoForm.exchange_rate) || 0)
-                  : null,
-              amount_bs:
-                manualAbonoForm.payment_method === 'Pago Móvil' ||
-                manualAbonoForm.payment_method === 'Transferencia Bs'
-                  ? Number(parseFloat(manualAbonoForm.amount_bs) || 0)
-                  : null,
-              origin_bank:
-                manualAbonoForm.payment_method === 'Pago Móvil' ||
-                manualAbonoForm.payment_method === 'Transferencia Bs'
-                  ? manualAbonoForm.origin_bank || null
-                  : null,
-              destination_bank:
-                manualAbonoForm.payment_method === 'Pago Móvil' ||
-                manualAbonoForm.payment_method === 'Transferencia Bs'
-                  ? manualAbonoForm.destination_bank || null
-                  : null,
-              payment_method: manualAbonoForm.payment_method,
-              reference_number: refNum,
-              created_by: userData?.user?.id,
-            },
-          ]);
+          const { error: payErr } = await supabase
+            .from('order_payments')
+            .insert([
+              {
+                order_id: b.order_id,
+                history_id: insertedHist?.id || null,
+                payment_date: manualAbonoForm.payment_date,
+                amount_usd: b.applied_amount_usd,
+                exchange_rate:
+                  manualAbonoForm.payment_method === 'Pago Móvil' ||
+                  manualAbonoForm.payment_method === 'Transferencia Bs'
+                    ? Number(parseFloat(manualAbonoForm.exchange_rate) || 0)
+                    : null,
+                amount_bs:
+                  manualAbonoForm.payment_method === 'Pago Móvil' ||
+                  manualAbonoForm.payment_method === 'Transferencia Bs'
+                    ? Number(parseFloat(manualAbonoForm.amount_bs) || 0)
+                    : null,
+                origin_bank:
+                  manualAbonoForm.payment_method === 'Pago Móvil' ||
+                  manualAbonoForm.payment_method === 'Transferencia Bs'
+                    ? manualAbonoForm.origin_bank || null
+                    : null,
+                destination_bank:
+                  manualAbonoForm.payment_method === 'Pago Móvil' ||
+                  manualAbonoForm.payment_method === 'Transferencia Bs'
+                    ? manualAbonoForm.destination_bank || null
+                    : null,
+                payment_method: manualAbonoForm.payment_method,
+                reference_number: refNum,
+                created_by: userData?.user?.id,
+              },
+            ]);
           if (payErr) throw payErr;
         }
         if (b.commission_discount_usd > 0) {
-          const { error: commPayErr } = await supabase.from('order_payments').insert([
-            {
-              order_id: b.order_id,
-              history_id: insertedHist?.id || null,
-              payment_date: manualAbonoForm.payment_date,
-              amount_usd: b.commission_discount_usd,
-              payment_method: 'Descuento Comisión Vendedor',
-              reference_number: `DESC-NE-${b.transaction_number}`,
-              created_by: userData?.user?.id,
-            },
-          ]);
+          const { error: commPayErr } = await supabase
+            .from('order_payments')
+            .insert([
+              {
+                order_id: b.order_id,
+                history_id: insertedHist?.id || null,
+                payment_date: manualAbonoForm.payment_date,
+                amount_usd: b.commission_discount_usd,
+                payment_method: 'Descuento Comisión Vendedor',
+                reference_number: `DESC-NE-${b.transaction_number}`,
+                created_by: userData?.user?.id,
+              },
+            ]);
           if (commPayErr) throw commPayErr;
           if (b.seller_id) {
             const { data: createdVale, error: valeErr } = await supabase
@@ -4647,9 +4781,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       }
 
       showToastSuccess(
-        `Abono manual registrado (${finalBreakdown.length} N.E.). Saldo a favor del cliente: $${saldoRestanteCliente.toFixed(
-          2
-        )}`
+        `Abono manual registrado (${
+          finalBreakdown.length
+        } N.E.). Saldo a favor del cliente: $${saldoRestanteCliente.toFixed(2)}`
       );
       setAbonoModalNote(null);
       setManualAbonoForm({
@@ -4843,11 +4977,184 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     }
   };
 
+  const handleOpenRevisionNoteByOrderId = async (orderId) => {
+    try {
+      setLoading(true);
+      const { data: noteObj, error } = await supabase
+        .from('sales_orders')
+        .select(
+          '*, seller:seller_id(id, full_name, email), client:client_id(id, name)'
+        )
+        .eq('id', orderId)
+        .single();
+      if (error || !noteObj)
+        throw error || new Error('No se encontró la nota.');
+      setIsPackingRevListOpen(false);
+      setIsPendingNotifOpen(false);
+      const isPending =
+        String(noteObj.status || '').toLowerCase() === 'pendiente';
+      if (isPending) {
+        handleTabChange('aprobaciones');
+      } else {
+        handleTabChange('cobranza');
+        setCobranzaInternalTab('control_ne');
+      }
+      await handleOpenEditNEPanel(noteObj, !isPending);
+    } catch (err) {
+      setErrorMsg('No se pudo abrir la N.E. de la revisión: ' + err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleApplyPackingRevision = async (rev, note) => {
+    try {
+      if (stagedPackingRevisions.some((r) => r.id === rev.id)) return;
+      const discPct = getDiscountPercent(
+        String(editNotePaymentDiscount || note.payment_discount || '53.38')
+      );
+      let nextItems = [...editNoteItems];
+      const nextOverrides = { ...stagedInventoryOverrides };
+
+      if (rev.issue_type === 'sin_existencia') {
+        const newQty = Math.max(0, Number(rev.available_qty || 0));
+        if (newQty === 0) {
+          nextItems = nextItems.filter(
+            (it) => it.product_id !== rev.original_product_id
+          );
+        } else {
+          nextItems = nextItems.map((it) => {
+            if (it.product_id === rev.original_product_id) {
+              return {
+                ...it,
+                quantity: newQty,
+                total_line_usd:
+                  newQty * Number(it.discounted_unit_price_usd || 0),
+              };
+            }
+            return it;
+          });
+        }
+        // Al guardar la nota, el inventario de este producto quedará en 0
+        if (rev.original_product_id) {
+          nextOverrides[rev.original_product_id] = 0;
+        }
+      } else if (rev.issue_type === 'sustitucion') {
+        nextItems = nextItems.filter(
+          (it) => it.product_id !== rev.original_product_id
+        );
+        const subProd = editNoteProductsList.find(
+          (p) => p.id === rev.substitute_product_id
+        );
+        if (!subProd) {
+          alert('No se encontró el producto sustituto en el catálogo.');
+          return;
+        }
+        const subQty = Math.max(1, Number(rev.substitute_qty || 1));
+        const vuDesc = Number(subProd.price_usd || 0) * (1 - discPct / 100);
+        const existingIdx = nextItems.findIndex(
+          (it) => it.product_id === subProd.id
+        );
+        if (existingIdx > -1) {
+          const combinedQty =
+            Number(nextItems[existingIdx].quantity || 0) + subQty;
+          nextItems[existingIdx] = {
+            ...nextItems[existingIdx],
+            quantity: combinedQty,
+            total_line_usd: combinedQty * vuDesc,
+          };
+        } else {
+          nextItems.push({
+            product_id: subProd.id,
+            code: subProd.code || 'S/C',
+            description: subProd.description || 'Producto',
+            quantity: subQty,
+            unit_price_usd: Number(subProd.price_usd || 0),
+            discounted_unit_price_usd: vuDesc,
+            total_line_usd: subQty * vuDesc,
+          });
+        }
+        // Si se indicó que no había existencia del original (available_qty >= 0), fijar ese inventario al guardar
+        if (rev.original_product_id && Number(rev.available_qty) >= 0) {
+          nextOverrides[rev.original_product_id] = Math.max(
+            0,
+            Number(rev.available_qty)
+          );
+        }
+      }
+
+      // Consolidar por product_id para evitar cualquier duplicado en la nota
+      const dedupedMap = new Map();
+      for (const it of nextItems) {
+        const key = String(it.product_id);
+        if (dedupedMap.has(key)) {
+          const prevIt = dedupedMap.get(key);
+          const mergedQty =
+            Number(prevIt.quantity || 0) + Number(it.quantity || 0);
+          const unitDisc = Number(
+            prevIt.discounted_unit_price_usd ||
+              it.discounted_unit_price_usd ||
+              0
+          );
+          dedupedMap.set(key, {
+            ...prevIt,
+            quantity: mergedQty,
+            total_line_usd: mergedQty * unitDisc,
+          });
+        } else {
+          dedupedMap.set(key, it);
+        }
+      }
+      setEditNoteItems(Array.from(dedupedMap.values()));
+      setStagedInventoryOverrides(nextOverrides);
+      setStagedPackingRevisions((prev) =>
+        prev.some((r) => r.id === rev.id) ? prev : [...prev, rev]
+      );
+      setNotePackingRevisions((prev) => prev.filter((r) => r.id !== rev.id));
+      showToastSuccess(
+        'Cambios aplicados a la nota. Pulsa "Guardar Cambios N.E." para confirmar y actualizar inventario.'
+      );
+    } catch (err) {
+      setErrorMsg('Error aplicando revisión de embalaje: ' + err.message);
+    }
+  };
+
+  const handleDiscardPackingRevision = async (revId) => {
+    try {
+      setLoading(true);
+      const { data: authData } = await supabase.auth.getUser();
+      await supabase
+        .from('packing_revision_requests')
+        .update({
+          status: 'descartada',
+          resolved_by: authData?.user?.id || null,
+          resolved_at: new Date().toISOString(),
+        })
+        .eq('id', revId);
+      setNotePackingRevisions((prev) => prev.filter((r) => r.id !== revId));
+      showToastSuccess('Solicitud de revisión descartada.');
+      await fetchPendingCounts();
+    } catch (err) {
+      setErrorMsg('Error descartando revisión: ' + err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleOpenEditNEPanel = async (note, isCobranza = false) => {
     try {
       setLoading(true);
       setErrorMsg('');
       setIsCobranzaNEModal(isCobranza);
+      const { data: revData } = await supabase
+        .from('packing_revision_requests')
+        .select('*')
+        .eq('order_id', note.id)
+        .eq('status', 'pendiente')
+        .order('created_at', { ascending: false });
+      setNotePackingRevisions(revData || []);
+      setStagedPackingRevisions([]);
+      setStagedInventoryOverrides({});
       const { data: prods, error: prodErr } = await supabase
         .from('products')
         .select('*')
@@ -4971,7 +5278,111 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     setEditNoteItems(editNoteItems.filter((i) => i.product_id !== product_id));
   };
 
+  const handleConfirmDeleteZeroItemsNote = async () => {
+    const note = zeroItemsConfirmNote;
+    if (!note) return;
+    try {
+      setLoading(true);
+      // 1. Revertir stock de los ítems actuales en DB antes de eliminar la nota
+      const { data: items, error: itemsErr } = await supabase
+        .from('order_items')
+        .select('product_id, quantity')
+        .eq('order_id', note.id);
+      if (!itemsErr && items) {
+        for (const item of items) {
+          const { data: prodData } = await supabase
+            .from('products')
+            .select('stock_current')
+            .eq('id', item.product_id)
+            .single();
+          if (prodData) {
+            const restoredStock =
+              Number(prodData.stock_current || 0) + Number(item.quantity || 0);
+            await supabase
+              .from('products')
+              .update({ stock_current: restoredStock })
+              .eq('id', item.product_id);
+          }
+        }
+      }
+
+      // 2. Aplicar overrides de inventario solicitados desde Revisión de Embalaje (ej. poner en 0)
+      for (const [pid, overrideStock] of Object.entries(
+        stagedInventoryOverrides || {}
+      )) {
+        await supabase
+          .from('products')
+          .update({ stock_current: Math.max(0, Number(overrideStock)) })
+          .eq('id', pid);
+      }
+
+      // 3. Eliminar solicitudes de revisión y órdenes de embalaje asociadas
+      const { data: packOrders } = await supabase
+        .from('packing_orders')
+        .select('id')
+        .eq('order_id', note.id);
+      const packIds = (packOrders || []).map((p) => p.id);
+
+      await supabase
+        .from('packing_revision_requests')
+        .delete()
+        .eq('order_id', note.id);
+      await supabase.from('packing_history').delete().eq('order_id', note.id);
+      if (packIds.length > 0) {
+        await supabase
+          .from('packing_order_items')
+          .delete()
+          .in('packing_order_id', packIds);
+        await supabase
+          .from('packing_order_snapshots')
+          .delete()
+          .in('packing_order_id', packIds);
+      }
+      await supabase.from('packing_orders').delete().eq('order_id', note.id);
+
+      // 4. Eliminar dependencias comerciales y la Nota de Entrega
+      await supabase.from('order_items').delete().eq('order_id', note.id);
+      await supabase.from('order_payments').delete().eq('order_id', note.id);
+      await supabase
+        .from('seller_payment_notifications')
+        .delete()
+        .eq('order_id', note.id);
+      await supabase.from('vales').delete().eq('order_id', note.id);
+      await supabase.from('penalties').delete().eq('order_id', note.id);
+      await supabase
+        .from('hierarchy_settlement_backups')
+        .delete()
+        .eq('subordinate_order_id', note.id);
+
+      const { error } = await supabase
+        .from('sales_orders')
+        .delete()
+        .eq('id', note.id);
+      if (error) throw error;
+
+      setZeroItemsConfirmNote(null);
+      setEditingNoteId(null);
+      setStagedPackingRevisions([]);
+      setStagedInventoryOverrides({});
+      setNotePackingRevisions([]);
+      showToastSuccess(
+        `Nota #${note.transaction_number} y su solicitud de embalaje eliminadas correctamente.`
+      );
+      await fetchPendingCounts();
+      fetchTabData();
+      fetchGlobalCreateNeAndCierreData();
+    } catch (err) {
+      setErrorMsg(err.message || 'Error al eliminar la nota sin artículos.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleSaveEditedNote = async (note) => {
+    if (editNoteItems.length === 0) {
+      setZeroItemsConfirmNote(note);
+      return;
+    }
     try {
       setLoading(true);
       const { data: oldItems, error: oldItemsErr } = await supabase
@@ -5077,25 +5488,485 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         .eq('order_id', note.id);
       if (delErr) throw delErr;
       if (editNoteItems.length > 0) {
-        const rowsToInsert = editNoteItems.map((item) => ({
-          order_id: note.id,
-          product_id: item.product_id,
-          quantity: item.quantity,
-          unit_price_usd: item.unit_price_usd,
-          discounted_unit_price_usd: item.discounted_unit_price_usd,
-          total_line_usd: item.total_line_usd,
-        }));
+        const uniqueOrderItemsMap = new Map();
+        for (const item of editNoteItems) {
+          const k = String(item.product_id);
+          if (uniqueOrderItemsMap.has(k)) {
+            const prevIt = uniqueOrderItemsMap.get(k);
+            const mergedQty =
+              Number(prevIt.quantity || 0) + Number(item.quantity || 0);
+            const discUnit = Number(
+              prevIt.discounted_unit_price_usd ||
+                item.discounted_unit_price_usd ||
+                0
+            );
+            uniqueOrderItemsMap.set(k, {
+              ...prevIt,
+              quantity: mergedQty,
+              total_line_usd: mergedQty * discUnit,
+            });
+          } else {
+            uniqueOrderItemsMap.set(k, {
+              order_id: note.id,
+              product_id: item.product_id,
+              quantity: item.quantity,
+              unit_price_usd: item.unit_price_usd,
+              discounted_unit_price_usd: item.discounted_unit_price_usd,
+              total_line_usd: item.total_line_usd,
+            });
+          }
+        }
+        const rowsToInsert = Array.from(uniqueOrderItemsMap.values());
         const { error: insErr } = await supabase
           .from('order_items')
           .insert(rowsToInsert);
         if (insErr) throw insErr;
       }
-      // Aplicar ajustes de inventario calculados por diferencia
+
+      // Sincronizar cambios con el módulo de Embalaje y Despacho si la nota está aprobada
+      if (String(note.status || '').toLowerCase() === 'aprobada') {
+        const { data: existingPackOrders } = await supabase
+          .from('packing_orders')
+          .select('id, status')
+          .eq('order_id', note.id)
+          .order('created_at', { ascending: false });
+
+        const dispatchedPackOrders = (existingPackOrders || []).filter(
+          (po) => po.status === 'entregado' || po.status === 'enviado'
+        );
+        const activeNonDispatchedOrders = (existingPackOrders || []).filter(
+          (po) => po.status !== 'entregado' && po.status !== 'enviado'
+        );
+        const isAlreadyDispatched =
+          dispatchedPackOrders.length > 0 &&
+          activeNonDispatchedOrders.length === 0;
+        const isAlreadyPackedInEmbalados =
+          existingPackOrders &&
+          existingPackOrders.length > 0 &&
+          existingPackOrders.some((po) => po.status === 'embalado');
+
+        if (!isAlreadyDispatched && !isAlreadyPackedInEmbalados) {
+          const { error: packSyncErr } = await supabase.rpc(
+            'sync_packing_order_changes',
+            { p_order_id: note.id }
+          );
+          if (packSyncErr) {
+            console.error(
+              'Error sincronizando embalaje tras edición:',
+              packSyncErr
+            );
+          }
+        }
+
+        // Sincronizar directamente packing_order_items de órdenes activas (no despachadas)
+        // para garantizar que si un producto pasó a 0 y luego se restituyó, siempre aparezca en Embalaje
+        if (
+          !isAlreadyDispatched &&
+          existingPackOrders &&
+          existingPackOrders.length > 0
+        ) {
+          try {
+            const { data: fullPackOrders } = await supabase
+              .from('packing_orders')
+              .select('id, status, is_edit_addition')
+              .eq('order_id', note.id)
+              .in('status', ['por_embalar', 'en_preparacion', 'embalado']);
+
+            const mainPackOrders = (fullPackOrders || []).filter(
+              (po) => !po.is_edit_addition
+            );
+            const targetOrders =
+              mainPackOrders.length > 0 ? mainPackOrders : fullPackOrders || [];
+
+            const desiredMap = new Map();
+            for (const it of editNoteItems) {
+              const k = String(it.product_id);
+              if (desiredMap.has(k)) {
+                const prev = desiredMap.get(k);
+                desiredMap.set(k, {
+                  ...prev,
+                  quantity:
+                    Number(prev.quantity || 0) + Number(it.quantity || 0),
+                });
+              } else {
+                const prodMeta =
+                  editNoteProductsList.find((x) => x.id === it.product_id) ||
+                  allProductsList.find((x) => x.id === it.product_id);
+                desiredMap.set(k, {
+                  product_id: it.product_id,
+                  code: prodMeta?.code || it.code || 'S/C',
+                  description:
+                    prodMeta?.description || it.description || 'Producto',
+                  image_url: prodMeta?.image_url || null,
+                  quantity: Number(it.quantity || 0),
+                });
+              }
+            }
+
+            for (const po of targetOrders) {
+              if (po.is_edit_addition) continue;
+              const { data: curPackItems } = await supabase
+                .from('packing_order_items')
+                .select('*')
+                .eq('packing_order_id', po.id);
+              const curMap = new Map(
+                (curPackItems || []).map((pi) => [String(pi.product_id), pi])
+              );
+
+              for (const [pid, desired] of desiredMap.entries()) {
+                const existing = curMap.get(pid);
+                if (!existing) {
+                  await supabase.from('packing_order_items').insert({
+                    order_id: note.id,
+                    packing_order_id: po.id,
+                    product_id: desired.product_id,
+                    product_code: desired.code,
+                    product_description: desired.description,
+                    product_image_url: desired.image_url,
+                    quantity_required: desired.quantity,
+                    change_type: 'inicial',
+                    checked_by_a: false,
+                    checked_by_b: false,
+                  });
+                } else if (
+                  Number(existing.quantity_required) !==
+                  Number(desired.quantity)
+                ) {
+                  await supabase
+                    .from('packing_order_items')
+                    .update({
+                      quantity_required: desired.quantity,
+                      change_type: 'inicial',
+                      checked_by_a: false,
+                      checked_by_b: false,
+                    })
+                    .eq('id', existing.id);
+                }
+              }
+
+              for (const [pid, existing] of curMap.entries()) {
+                if (!desiredMap.has(pid)) {
+                  await supabase
+                    .from('packing_order_items')
+                    .delete()
+                    .eq('id', existing.id);
+                }
+              }
+            }
+          } catch (directSyncErr) {
+            console.warn(
+              'Aviso sincronizando packing_order_items:',
+              directSyncErr
+            );
+          }
+        }
+
+        // Registrar detalle legible de modificaciones en packing_history
+        try {
+          const changeLines = [];
+          const newMap = {};
+          for (const it of editNoteItems) {
+            newMap[it.product_id] =
+              (newMap[it.product_id] || 0) + Number(it.quantity || 0);
+          }
+          const getProdLabel = (pid) => {
+            const p =
+              editNoteProductsList.find((x) => x.id === pid) ||
+              allProductsList.find((x) => x.id === pid);
+            const it = editNoteItems.find((x) => x.product_id === pid);
+            const code = p?.code || it?.code || 'S/C';
+            const desc = p?.description || it?.description || 'Producto';
+            return `[${code}] ${desc}`;
+          };
+
+          for (const [pid, newQty] of Object.entries(newMap)) {
+            const oldQty = Number(oldQtyMap[pid] || 0);
+            if (oldQty === 0) {
+              changeLines.push(
+                `+ Agregado: ${getProdLabel(pid)} (${newQty} und.)`
+              );
+            } else if (newQty > oldQty) {
+              changeLines.push(
+                `↑ Cantidad aumentada: ${getProdLabel(
+                  pid
+                )} (${oldQty} → ${newQty} und.)`
+              );
+            } else if (newQty < oldQty) {
+              changeLines.push(
+                `↓ Cantidad reducida: ${getProdLabel(
+                  pid
+                )} (${oldQty} → ${newQty} und.)`
+              );
+            }
+          }
+          for (const [pid, oldQty] of Object.entries(oldQtyMap || {})) {
+            if (
+              !Object.prototype.hasOwnProperty.call(newMap, pid) &&
+              Number(oldQty) > 0
+            ) {
+              changeLines.push(
+                `✕ Eliminado: ${getProdLabel(pid)} (antes ${oldQty} und.)`
+              );
+            }
+          }
+
+          // Caso especial: Nota que YA está en Historial (entregado / enviado)
+          if (
+            changeLines.length > 0 &&
+            isAlreadyDispatched &&
+            existingPackOrders &&
+            existingPackOrders.length > 0
+          ) {
+            const additions = [];
+            const removals = [];
+            for (const [pid, newQty] of Object.entries(newMap)) {
+              const oldQty = Number(oldQtyMap[pid] || 0);
+              if (newQty > oldQty) {
+                const prodMeta =
+                  editNoteProductsList.find((x) => x.id === pid) ||
+                  allProductsList.find((x) => x.id === pid);
+                const it = editNoteItems.find(
+                  (x) => String(x.product_id) === String(pid)
+                );
+                additions.push({
+                  product_id: pid,
+                  code: prodMeta?.code || it?.code || 'S/C',
+                  description:
+                    prodMeta?.description || it?.description || 'Producto',
+                  image_url: prodMeta?.image_url || null,
+                  oldQty,
+                  newQty,
+                  diffQty: newQty - oldQty,
+                  change_type: oldQty === 0 ? 'agregado' : 'cantidad_aumentada',
+                });
+              } else if (newQty < oldQty) {
+                removals.push({
+                  label: getProdLabel(pid),
+                  oldQty,
+                  newQty,
+                  returnedQty: oldQty - newQty,
+                  isFullDelete: false,
+                });
+              }
+            }
+            for (const [pid, oldQty] of Object.entries(oldQtyMap || {})) {
+              if (
+                !Object.prototype.hasOwnProperty.call(newMap, pid) &&
+                Number(oldQty) > 0
+              ) {
+                removals.push({
+                  label: getProdLabel(pid),
+                  oldQty: Number(oldQty),
+                  newQty: 0,
+                  returnedQty: Number(oldQty),
+                  isFullDelete: true,
+                });
+              }
+            }
+
+            // 1. Devoluciones / eliminaciones post-despacho -> SOLO registro en historial (sin revisión)
+            for (const rem of removals) {
+              await supabase.from('packing_history').insert({
+                packing_order_id: existingPackOrders[0].id,
+                order_id: note.id,
+                event_type: rem.isFullDelete
+                  ? 'eliminado'
+                  : 'reduccion_cantidad',
+                details: rem.isFullDelete
+                  ? `↩️ Devolución / Producto eliminado (post-despacho): ${rem.label} — Se devolvieron ${rem.returnedQty} und.`
+                  : `↩️ Devolución parcial (post-despacho): ${rem.label} — De ${rem.oldQty} a ${rem.newQty} und. (se devolvieron ${rem.returnedQty} und.).`,
+              });
+            }
+
+            // 2. Agregados o aumentos post-despacho -> Crear anexo en Estado de Órdenes SOLO con la diferencia
+            if (additions.length > 0) {
+              const { data: newAnnex, error: annexErr } = await supabase
+                .from('packing_orders')
+                .insert({
+                  order_id: note.id,
+                  transaction_number: note.transaction_number,
+                  client_id: note.client_id,
+                  seller_id: note.seller_id,
+                  status: 'por_embalar',
+                  is_edit_addition: true,
+                })
+                .select('id')
+                .single();
+              if (annexErr) throw annexErr;
+
+              const annexItems = additions.map((ad) => ({
+                order_id: note.id,
+                packing_order_id: newAnnex.id,
+                product_id: ad.product_id,
+                product_code: ad.code,
+                product_description: ad.description,
+                product_image_url: ad.image_url,
+                quantity_required: ad.diffQty,
+                change_type: 'inicial',
+                checked_by_a: false,
+                checked_by_b: false,
+              }));
+              const { error: annexItemsErr } = await supabase
+                .from('packing_order_items')
+                .insert(annexItems);
+              if (annexItemsErr) throw annexItemsErr;
+
+              const addSummary = additions
+                .map((ad) =>
+                  ad.oldQty === 0
+                    ? `+ Agregado producto nuevo [${ad.code}] ${ad.description} (${ad.diffQty} und.)`
+                    : `↑ Enviado a Estado de Órdenes para embalar ${ad.diffQty} und. nuevas de [${ad.code}] ${ad.description} (el vendedor ya tiene ${ad.oldQty} und. entregadas → total ${ad.newQty} und.)`
+                )
+                .join(' | ');
+
+              await supabase.from('packing_history').insert({
+                packing_order_id: newAnnex.id,
+                order_id: note.id,
+                event_type: 'modificado_admin',
+                details: `📦 ${addSummary}`,
+              });
+            } else {
+              // Si solo hubo devoluciones/eliminaciones, registrar también evento resumen en historial
+              await supabase.from('packing_history').insert({
+                packing_order_id: existingPackOrders[0].id,
+                order_id: note.id,
+                event_type: 'modificado_admin',
+                details: `Modificada desde Admin después de despacho (${existingPackOrders[0].status.toUpperCase()}): ${changeLines.join(
+                  ' | '
+                )}`,
+              });
+            }
+          } else if (
+            changeLines.length > 0 &&
+            existingPackOrders &&
+            existingPackOrders.length > 0
+          ) {
+            // Si hay órdenes en Estado de Órdenes (por_embalar / en_preparacion), reiniciarlas desde el inicio
+            const estadoPackIds = existingPackOrders
+              .filter(
+                (po) =>
+                  po.status === 'por_embalar' || po.status === 'en_preparacion'
+              )
+              .map((po) => po.id);
+            if (estadoPackIds.length > 0) {
+              await supabase
+                .from('packing_orders')
+                .update({
+                  status: 'por_embalar',
+                  packer_a_id: null,
+                  packer_a_name: null,
+                  packer_b_id: null,
+                  packer_b_name: null,
+                  packer_a_completed_at: null,
+                  started_at: null,
+                })
+                .in('id', estadoPackIds);
+              await supabase
+                .from('packing_order_items')
+                .update({ checked_by_a: false, checked_by_b: false })
+                .in('packing_order_id', estadoPackIds);
+            }
+
+            // Si está en Embalados, mantenerla en Embalados pero limpiar checks para exigir verificación A -> B
+            const embaladoPackIds = existingPackOrders
+              .filter((po) => po.status === 'embalado')
+              .map((po) => po.id);
+            if (embaladoPackIds.length > 0) {
+              await supabase
+                .from('packing_orders')
+                .update({ packer_a_completed_at: null })
+                .in('id', embaladoPackIds);
+              await supabase
+                .from('packing_order_items')
+                .update({ checked_by_a: false, checked_by_b: false })
+                .in('packing_order_id', embaladoPackIds);
+            }
+
+            await supabase.from('packing_history').insert({
+              packing_order_id: existingPackOrders[0].id,
+              order_id: note.id,
+              event_type: 'modificado_admin',
+              details: isAlreadyDispatched
+                ? `Modificada desde Admin después de despacho (${existingPackOrders[0].status.toUpperCase()}): ${changeLines.join(
+                    ' | '
+                  )}`
+                : changeLines.join(' | '),
+            });
+          }
+        } catch (histErr) {
+          console.warn(
+            'Aviso al registrar detalle de modificación en embalaje:',
+            histErr
+          );
+        }
+      }
+
+      // Aplicar ajustes de inventario calculados por diferencia (respetando montos fijados desde Revisión de Embalaje)
+      const appliedPidSet = new Set();
       for (const upd of stockUpdates) {
+        const hasOverride = Object.prototype.hasOwnProperty.call(
+          stagedInventoryOverrides,
+          upd.product_id
+        );
+        const finalStock = hasOverride
+          ? Math.max(0, Number(stagedInventoryOverrides[upd.product_id]))
+          : upd.newStock;
+        appliedPidSet.add(upd.product_id);
         await supabase
           .from('products')
-          .update({ stock_current: upd.newStock })
+          .update({ stock_current: finalStock })
           .eq('id', upd.product_id);
+      }
+      for (const [pid, overrideStock] of Object.entries(
+        stagedInventoryOverrides
+      )) {
+        if (!appliedPidSet.has(pid)) {
+          await supabase
+            .from('products')
+            .update({ stock_current: Math.max(0, Number(overrideStock)) })
+            .eq('id', pid);
+        }
+      }
+
+      // Si había revisiones de embalaje aplicadas al guardar la nota, marcarlas como 'aplicada' y ajustar ítems activos en embalaje
+      if (stagedPackingRevisions.length > 0) {
+        const { data: authData } = await supabase.auth.getUser();
+        for (const rev of stagedPackingRevisions) {
+          if (rev.issue_type === 'sin_existencia' && rev.packing_order_id) {
+            const stillInNote = editNoteItems.some(
+              (it) => String(it.product_id) === String(rev.original_product_id)
+            );
+            const adjQty = Math.max(0, Number(rev.available_qty || 0));
+            if (!stillInNote && adjQty === 0) {
+              await supabase
+                .from('packing_order_items')
+                .delete()
+                .eq('packing_order_id', rev.packing_order_id)
+                .eq('product_id', rev.original_product_id);
+            } else {
+              await supabase
+                .from('packing_order_items')
+                .update({
+                  quantity_required: adjQty,
+                  checked_by_a: false,
+                  checked_by_b: false,
+                })
+                .eq('packing_order_id', rev.packing_order_id)
+                .eq('product_id', rev.original_product_id);
+            }
+          }
+          await supabase
+            .from('packing_revision_requests')
+            .update({
+              status: 'aplicada',
+              resolved_by: authData?.user?.id || null,
+              resolved_at: new Date().toISOString(),
+            })
+            .eq('id', rev.id);
+        }
+        setStagedPackingRevisions([]);
+        setStagedInventoryOverrides({});
+        await fetchPendingCounts();
       }
       showToastSuccess(
         `Nota N° ${
@@ -5675,7 +6546,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       }}
     >
       {/* --- ESTILOS RESPONSIVOS (E) --- */}
-      <style>{`.admin-tabs-desktop { display: flex; gap: 8px; border-bottom: 2px solid #e5e7eb; margin-bottom: 24px; flex-wrap: wrap; } .admin-tabs-mobile { display: none; position: relative; margin-bottom: 24px; } .admin-mobile-trigger { width: 100%; padding: 12px 16px; background: #ffffff; border: 1px solid #d1d5db; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-weight: 700; color: #111827; font-size: 14px; } .admin-mobile-dropdown { position: absolute; top: calc(100% + 4px); left: 0; right: 0; background: #ffffff; border: 1px solid #d1d5db; border-radius: 8px; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1); z-index: 1000; overflow: hidden; } .admin-mobile-item { padding: 12px 16px; display: flex; alignItems: center; gap: 10px; cursor: pointer; border-bottom: 1px solid #e5e7eb; color: #4b5563; font-size: 14px; transition: background 0.15s; } .admin-mobile-item:last-child { border-bottom: none; } .admin-mobile-item:hover { background: #fef2f2; } .admin-mobile-item.active { background: #fef2f2; color: #dc2626; font-weight: 700; } .admin-aging-section { background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; } .admin-aging-title { font-size: 13px; font-weight: 800; color: #78350f; margin-bottom: 10px; display: flex; alignItems: center; gap: 8px; } .admin-aging-item { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: #ffffff; border: 1px solid #fde68a; border-radius: 6px; margin-bottom: 6px; font-size: 12px; } .admin-aging-item:last-child { margin-bottom: 0; } .admin-days-30 { text-decoration: underline; text-decoration-color: #eab308; text-decoration-thickness: 3px; text-underline-offset: 3px; } .admin-days-45 { text-decoration: underline; text-decoration-color: #f97316; text-decoration-thickness: 3px; text-underline-offset: 3px; } .admin-days-60 { text-decoration: underline; text-decoration-color: #dc2626; text-decoration-thickness: 3px; text-underline-offset: 3px; } .admin-table-desktop { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; } .admin-mobile-cards { display: none; } .admin-mobile-card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; marginBottom: 10px; boxShadow: 0 1px 2px rgba(0,0,0,0.05); } .admin-mobile-card-header { font-size: 14px; font-weight: 800; color: #111827; border-bottom: 1px solid #e5e7eb; padding-bottom: 8px; margin-bottom: 8px; } .admin-mobile-card-row { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; font-size: 12px; border-bottom: 1px dashed #f3f4f6; } .admin-mobile-card-row:last-child { border-bottom: none; } .admin-mobile-card-label { color: #6b7280; font-weight: 600; font-size: 11px; } .admin-mobile-card-value { color: #111827; font-weight: 600; text-align: right; max-width: 60%; word-break: break-word; } .admin-mobile-card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #e5e7eb; } @media (max-width: 768px) { .admin-tabs-desktop { display: none !important; } .admin-tabs-mobile { display: block !important; } .admin-table-desktop { display: none !important; } .admin-mobile-cards { display: block !important; } .admin-mobile-card-actions button { font-size: 10px !important; padding: 5px 8px !important; } .admin-tab-button-desktop { padding: 10px 12px !important; font-size: 12px !important; } .admin-action-btn-mobile { padding: 5px 8px !important; font-size: 10px !important; } } .floating-toast-success { position: fixed !important; top: 24px !important; left: 50% !important; transform: translateX(-50%) !important; z-index: 9999 !important; width: 90% !important; max-width: 500px !important; box-shadow: 0 10px 25px rgba(0,0,0,0.2) !important; } .floating-toast-error { position: fixed !important; top: 24px !important; left: 50% !important; transform: translateX(-50%) !important; z-index: 9999 !important; width: 90% !important; max-width: 500px !important; box-shadow: 0 10px 25px rgba(0,0,0,0.2) !important; }`}</style>
+      <style>{`@keyframes adminBellSwing { 0% { transform: rotate(0deg) scale(1); } 15% { transform: rotate(16deg) scale(1.1); } 30% { transform: rotate(-14deg) scale(1.1); } 45% { transform: rotate(12deg) scale(1.05); } 60% { transform: rotate(-10deg) scale(1.05); } 75% { transform: rotate(6deg) scale(1); } 100% { transform: rotate(0deg) scale(1); } } .admin-tabs-desktop { display: flex; gap: 8px; border-bottom: 2px solid #e5e7eb; margin-bottom: 24px; flex-wrap: wrap; } .admin-tabs-mobile { display: none; position: relative; margin-bottom: 24px; } .admin-mobile-trigger { width: 100%; padding: 12px 16px; background: #ffffff; border: 1px solid #d1d5db; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-weight: 700; color: #111827; font-size: 14px; } .admin-mobile-dropdown { position: absolute; top: calc(100% + 4px); left: 0; right: 0; background: #ffffff; border: 1px solid #d1d5db; border-radius: 8px; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1); z-index: 1000; overflow: hidden; } .admin-mobile-item { padding: 12px 16px; display: flex; alignItems: center; gap: 10px; cursor: pointer; border-bottom: 1px solid #e5e7eb; color: #4b5563; font-size: 14px; transition: background 0.15s; } .admin-mobile-item:last-child { border-bottom: none; } .admin-mobile-item:hover { background: #fef2f2; } .admin-mobile-item.active { background: #fef2f2; color: #dc2626; font-weight: 700; } .admin-aging-section { background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; } .admin-aging-title { font-size: 13px; font-weight: 800; color: #78350f; margin-bottom: 10px; display: flex; alignItems: center; gap: 8px; } .admin-aging-item { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: #ffffff; border: 1px solid #fde68a; border-radius: 6px; margin-bottom: 6px; font-size: 12px; } .admin-aging-item:last-child { margin-bottom: 0; } .admin-days-30 { text-decoration: underline; text-decoration-color: #eab308; text-decoration-thickness: 3px; text-underline-offset: 3px; } .admin-days-45 { text-decoration: underline; text-decoration-color: #f97316; text-decoration-thickness: 3px; text-underline-offset: 3px; } .admin-days-60 { text-decoration: underline; text-decoration-color: #dc2626; text-decoration-thickness: 3px; text-underline-offset: 3px; } .admin-table-desktop { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; } .admin-mobile-cards { display: none; } .admin-mobile-card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; marginBottom: 10px; boxShadow: 0 1px 2px rgba(0,0,0,0.05); } .admin-mobile-card-header { font-size: 14px; font-weight: 800; color: #111827; border-bottom: 1px solid #e5e7eb; padding-bottom: 8px; margin-bottom: 8px; } .admin-mobile-card-row { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; font-size: 12px; border-bottom: 1px dashed #f3f4f6; } .admin-mobile-card-row:last-child { border-bottom: none; } .admin-mobile-card-label { color: #6b7280; font-weight: 600; font-size: 11px; } .admin-mobile-card-value { color: #111827; font-weight: 600; text-align: right; max-width: 60%; word-break: break-word; } .admin-mobile-card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #e5e7eb; } @media (max-width: 768px) { .admin-tabs-desktop { display: none !important; } .admin-tabs-mobile { display: block !important; } .admin-table-desktop { display: none !important; } .admin-mobile-cards { display: block !important; } .admin-mobile-card-actions button { font-size: 10px !important; padding: 5px 8px !important; } .admin-tab-button-desktop { padding: 10px 12px !important; font-size: 12px !important; } .admin-action-btn-mobile { padding: 5px 8px !important; font-size: 10px !important; } } .floating-toast-success { position: fixed !important; top: 24px !important; left: 50% !important; transform: translateX(-50%) !important; z-index: 99999 !important; width: 90% !important; max-width: 500px !important; box-shadow: 0 10px 25px rgba(0,0,0,0.2) !important; } .floating-toast-error { position: fixed !important; top: 24px !important; left: 50% !important; transform: translateX(-50%) !important; z-index: 99999 !important; width: 90% !important; max-width: 500px !important; box-shadow: 0 10px 25px rgba(0,0,0,0.2) !important; }`}</style>
       {/* F. NOTIFICACIONES GLOBALES FLOTANTES */}
       {errorMsg && (
         <div
@@ -5758,12 +6629,18 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
               gap: '10px',
               padding: '8px 14px',
               backgroundColor:
-                pendingCounts.vales + pendingCounts.ne + pendingCounts.abonos >
+                pendingCounts.vales +
+                  pendingCounts.ne +
+                  pendingCounts.abonos +
+                  pendingCounts.embalaje >
                 0
                   ? '#FEF2F2'
                   : '#F9FAFB',
               border: `1px solid ${
-                pendingCounts.vales + pendingCounts.ne + pendingCounts.abonos >
+                pendingCounts.vales +
+                  pendingCounts.ne +
+                  pendingCounts.abonos +
+                  pendingCounts.embalaje >
                 0
                   ? '#FECACA'
                   : '#E5E7EB'
@@ -5781,25 +6658,42 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                 alignItems: 'center',
               }}
             >
-              <Bell
-                size={18}
-                color={
-                  pendingCounts.vales +
-                    pendingCounts.ne +
-                    pendingCounts.abonos >
-                  0
-                    ? '#DC2626'
-                    : '#4B5563'
-                }
-              />
-              {pendingCounts.vales + pendingCounts.ne + pendingCounts.abonos >
+              {pendingCounts.vales +
+                pendingCounts.ne +
+                pendingCounts.abonos +
+                pendingCounts.embalaje >
+              0 ? (
+                <span
+                  style={{
+                    width: '28px',
+                    height: '28px',
+                    borderRadius: '9999px',
+                    backgroundColor: '#DC2626',
+                    color: '#FFFFFF',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    boxShadow: '0 2px 6px rgba(220,38,38,0.45)',
+                    animation: 'adminBellSwing 1.4s ease-in-out infinite',
+                    transformOrigin: 'top center',
+                  }}
+                >
+                  <Bell size={15} />
+                </span>
+              ) : (
+                <Bell size={18} color="#4B5563" />
+              )}
+              {pendingCounts.vales +
+                pendingCounts.ne +
+                pendingCounts.abonos +
+                pendingCounts.embalaje >
                 0 && (
                 <span
                   style={{
                     position: 'absolute',
                     top: '-6px',
                     right: '-6px',
-                    backgroundColor: '#DC2626',
+                    backgroundColor: '#111827',
                     color: '#FFFFFF',
                     borderRadius: '9999px',
                     fontSize: '10px',
@@ -5810,11 +6704,13 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                     alignItems: 'center',
                     justifyContent: 'center',
                     padding: '0 4px',
+                    border: '1px solid #ffffff',
                   }}
                 >
                   {pendingCounts.vales +
                     pendingCounts.ne +
-                    pendingCounts.abonos}
+                    pendingCounts.abonos +
+                    pendingCounts.embalaje}
                 </span>
               )}
             </div>
@@ -5877,6 +6773,22 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                 }}
               >
                 Abonos Pendientes: {pendingCounts.abonos}
+              </span>
+              <span
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsPackingRevListOpen(true);
+                  setIsPendingNotifOpen(false);
+                }}
+                style={{
+                  backgroundColor:
+                    pendingCounts.embalaje > 0 ? '#FEE2E2' : '#E5E7EB',
+                  color: pendingCounts.embalaje > 0 ? '#DC2626' : '#4B5563',
+                  padding: '3px 8px',
+                  borderRadius: '6px',
+                }}
+              >
+                Revisión Embalaje: {pendingCounts.embalaje}
               </span>
             </div>
           </button>
@@ -6013,6 +6925,40 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                   }}
                 >
                   {pendingCounts.abonos}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsPackingRevListOpen(true);
+                  setIsPendingNotifOpen(false);
+                }}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  padding: '8px 10px',
+                  backgroundColor: '#F9FAFB',
+                  border: '1px solid #E5E7EB',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  fontSize: '12px',
+                  fontWeight: '700',
+                  color: '#111827',
+                }}
+              >
+                <span>Revisión Embalaje</span>
+                <span
+                  style={{
+                    backgroundColor:
+                      pendingCounts.embalaje > 0 ? '#DC2626' : '#9CA3AF',
+                    color: '#FFFFFF',
+                    borderRadius: '9999px',
+                    padding: '2px 8px',
+                    fontSize: '11px',
+                  }}
+                >
+                  {pendingCounts.embalaje}
                 </span>
               </button>
             </div>
@@ -7813,6 +8759,221 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                     Cerrar Panel
                   </button>
                 </div>
+                {stagedPackingRevisions.length > 0 && (
+                  <div
+                    style={{
+                      backgroundColor: '#ECFDF5',
+                      border: '1px solid #059669',
+                      color: '#065F46',
+                      borderRadius: '8px',
+                      padding: '10px 14px',
+                      marginBottom: '12px',
+                      fontSize: '12px',
+                      fontWeight: '700',
+                    }}
+                  >
+                    ✓ {stagedPackingRevisions.length} ajuste(s) de Revisión de
+                    Embalaje cargado(s) en la nota. Haz clic en{' '}
+                    <strong>"Guardar Cambios N.E."</strong> al final para
+                    actualizar el inventario y el historial.
+                  </div>
+                )}
+                {notePackingRevisions.length > 0 && (
+                  <div
+                    style={{
+                      backgroundColor: '#FEF2F2',
+                      border: '2px solid #DC2626',
+                      borderRadius: '10px',
+                      padding: '14px',
+                      marginBottom: '16px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        color: '#991B1B',
+                        fontWeight: '900',
+                        fontSize: '14px',
+                      }}
+                    >
+                      <AlertTriangle size={18} color="#DC2626" />
+                      <span>
+                        Revisión de Embalaje Pendiente (
+                        {notePackingRevisions.length})
+                      </span>
+                    </div>
+                    {notePackingRevisions.map((rev) => (
+                      <div
+                        key={rev.id}
+                        style={{
+                          backgroundColor: '#FFFFFF',
+                          border: '1px solid #FCA5A5',
+                          borderRadius: '8px',
+                          padding: '12px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: '6px',
+                          }}
+                        >
+                          <div
+                            style={{
+                              fontSize: '13px',
+                              fontWeight: '800',
+                              color: '#111827',
+                            }}
+                          >
+                            Producto original: [{rev.original_product_code}]{' '}
+                            {rev.original_product_description} (Pedido:{' '}
+                            {rev.original_qty} und.)
+                          </div>
+                          <span style={{ fontSize: '11px', color: '#6B7280' }}>
+                            Reportado por:{' '}
+                            <strong>
+                              {rev.reported_by_name || 'Embalaje'}
+                            </strong>{' '}
+                            · {new Date(rev.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                        {rev.issue_type === 'sin_existencia' ? (
+                          <div
+                            style={{
+                              fontSize: '12px',
+                              color: '#991B1B',
+                              backgroundColor: '#FEF2F2',
+                              padding: '8px 10px',
+                              borderRadius: '6px',
+                              lineHeight: '1.45',
+                            }}
+                          >
+                            <div>
+                              <strong>Motivo:</strong> No hay existencia
+                              suficiente en almacén.
+                            </div>
+                            <div>
+                              <strong>Existencia física reportada:</strong>{' '}
+                              {rev.available_qty} und. (de {rev.original_qty}{' '}
+                              pedidas).
+                            </div>
+                            <div>
+                              <strong>Acción al aplicar:</strong> Ajusta la N.E.
+                              a <strong>{rev.available_qty} und.</strong>
+                              {Number(rev.available_qty) === 0
+                                ? ' (elimina la línea)'
+                                : ''}
+                              , pone el inventario de este producto en{' '}
+                              <strong>0</strong>, recalcula totales y actualiza
+                              el historial.
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              fontSize: '12px',
+                              color: '#92400E',
+                              backgroundColor: '#FFFBEB',
+                              padding: '8px 10px',
+                              borderRadius: '6px',
+                              lineHeight: '1.45',
+                            }}
+                          >
+                            <div>
+                              <strong>Motivo:</strong> Sustitución de producto.
+                            </div>
+                            <div>
+                              <strong>Producto sustituto:</strong> [
+                              {rev.substitute_product_code}]{' '}
+                              {rev.substitute_product_description} —{' '}
+                              <strong>{rev.substitute_qty} und.</strong>
+                            </div>
+                            <div>
+                              <strong>Situación del producto original:</strong>{' '}
+                              {Number(rev.available_qty) >= 0
+                                ? `No hay existencia suficiente. Al aplicar, el inventario del original se actualizará a ${rev.available_qty} und.`
+                                : `Sí hay existencia (sustitución por otro motivo). Al aplicar, se restaurarán ${rev.original_qty} und. al inventario del original.`}
+                            </div>
+                            <div>
+                              <strong>Acción al aplicar:</strong> Reemplaza el
+                              producto en la N.E., descuenta{' '}
+                              {rev.substitute_qty} und. del sustituto, recalcula
+                              totales y actualiza el historial.
+                            </div>
+                          </div>
+                        )}
+                        {rev.notes && (
+                          <div
+                            style={{
+                              fontSize: '11px',
+                              color: '#374151',
+                              backgroundColor: '#F3F4F6',
+                              padding: '6px 8px',
+                              borderRadius: '6px',
+                            }}
+                          >
+                            <strong>Observación del embalador:</strong>{' '}
+                            {rev.notes}
+                          </div>
+                        )}
+                        <div
+                          style={{
+                            display: 'flex',
+                            gap: '8px',
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleApplyPackingRevision(rev, editingNote)
+                            }
+                            disabled={loading}
+                            style={{
+                              padding: '8px 14px',
+                              backgroundColor: '#DC2626',
+                              color: '#FFFFFF',
+                              border: 'none',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              fontWeight: '800',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Aplicar Cambios a N.E. e Inventario (0)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDiscardPackingRevision(rev.id)}
+                            disabled={loading}
+                            style={{
+                              padding: '8px 12px',
+                              backgroundColor: '#F3F4F6',
+                              color: '#374151',
+                              border: '1px solid #D1D5DB',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              fontWeight: '700',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Descartar
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div
                   style={{
                     display: 'flex',
@@ -9057,10 +10218,15 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                                 }}
                               >
                                 {(() => {
-                                  const paidAmt = Number(note.total_paid_usd || 0);
-                                  const balAmt = Number(note.balance_due_usd || 0);
+                                  const paidAmt = Number(
+                                    note.total_paid_usd || 0
+                                  );
+                                  const balAmt = Number(
+                                    note.balance_due_usd || 0
+                                  );
                                   const effectiveStatus =
-                                    note.payment_status === 'cerrada' || balAmt <= 0.009
+                                    note.payment_status === 'cerrada' ||
+                                    balAmt <= 0.009
                                       ? 'cerrada'
                                       : paidAmt <= 0.009
                                       ? 'pendiente'
@@ -9154,27 +10320,30 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                                     Ver Notif.
                                   </button>
                                 )}
-                                {note.payment_status !== 'cerrada' && Number(note.balance_due_usd || 0) > 0.009 && (
-                                  <button
-                                    onClick={() => handleOpenManualAbonoModal(note)}
-                                    style={{
-                                      width: '88px',
-                                      padding: '5px 6px',
-                                      backgroundColor: '#D1FAE5',
-                                      color: '#065F46',
-                                      border: '1px solid #A7F3D0',
-                                      borderRadius: '4px',
-                                      fontSize: '11px',
-                                      fontWeight: 'bold',
-                                      cursor: 'pointer',
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                    }}
-                                  >
-                                    + Abono
-                                  </button>
-                                )}
+                                {note.payment_status !== 'cerrada' &&
+                                  Number(note.balance_due_usd || 0) > 0.009 && (
+                                    <button
+                                      onClick={() =>
+                                        handleOpenManualAbonoModal(note)
+                                      }
+                                      style={{
+                                        width: '88px',
+                                        padding: '5px 6px',
+                                        backgroundColor: '#D1FAE5',
+                                        color: '#065F46',
+                                        border: '1px solid #A7F3D0',
+                                        borderRadius: '4px',
+                                        fontSize: '11px',
+                                        fontWeight: 'bold',
+                                        cursor: 'pointer',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'center',
+                                      }}
+                                    >
+                                      + Abono
+                                    </button>
+                                  )}
                                 <button
                                   onClick={() => setModalGpsNote(note)}
                                   style={{
@@ -9460,24 +10629,27 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                                 Ver Notif.
                               </button>
                             )}
-                            {note.payment_status !== 'cerrada' && Number(note.balance_due_usd || 0) > 0.009 && (
-                              <button
-                                onClick={() => handleOpenManualAbonoModal(note)}
-                                className="admin-action-btn-mobile"
-                                style={{
-                                  padding: '5px 8px',
-                                  backgroundColor: '#059669',
-                                  color: '#ffffff',
-                                  border: 'none',
-                                  borderRadius: '4px',
-                                  fontSize: '11px',
-                                  fontWeight: 'bold',
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                + Abono
-                              </button>
-                            )}
+                            {note.payment_status !== 'cerrada' &&
+                              Number(note.balance_due_usd || 0) > 0.009 && (
+                                <button
+                                  onClick={() =>
+                                    handleOpenManualAbonoModal(note)
+                                  }
+                                  className="admin-action-btn-mobile"
+                                  style={{
+                                    padding: '5px 8px',
+                                    backgroundColor: '#059669',
+                                    color: '#ffffff',
+                                    border: 'none',
+                                    borderRadius: '4px',
+                                    fontSize: '11px',
+                                    fontWeight: 'bold',
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  + Abono
+                                </button>
+                              )}
                             <button
                               onClick={() => setModalGpsNote(note)}
                               className="admin-action-btn-mobile"
@@ -9773,7 +10945,13 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                               textAlign: 'center',
                             }}
                           >
-                            <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                gap: '6px',
+                                justifyContent: 'center',
+                              }}
+                            >
                               <button
                                 onClick={() => setHistoryDetailModal(item)}
                                 style={{
@@ -9790,7 +10968,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                                 Detalle
                               </button>
                               <button
-                                onClick={() => handleRequestDeleteSingleHistory(item)}
+                                onClick={() =>
+                                  handleRequestDeleteSingleHistory(item)
+                                }
                                 style={{
                                   padding: '5px 8px',
                                   backgroundColor: '#fee2e2',
@@ -9926,7 +11106,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                             Ver Detalle
                           </button>
                           <button
-                            onClick={() => handleRequestDeleteSingleHistory(item)}
+                            onClick={() =>
+                              handleRequestDeleteSingleHistory(item)
+                            }
                             className="admin-action-btn-mobile"
                             style={{
                               padding: '5px 8px',
@@ -10010,6 +11192,221 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                     Cerrar Panel
                   </button>
                 </div>
+                {stagedPackingRevisions.length > 0 && (
+                  <div
+                    style={{
+                      backgroundColor: '#ECFDF5',
+                      border: '1px solid #059669',
+                      color: '#065F46',
+                      borderRadius: '8px',
+                      padding: '10px 14px',
+                      marginBottom: '12px',
+                      fontSize: '12px',
+                      fontWeight: '700',
+                    }}
+                  >
+                    ✓ {stagedPackingRevisions.length} ajuste(s) de Revisión de
+                    Embalaje cargado(s) en la nota. Haz clic en{' '}
+                    <strong>"Guardar Cambios N.E."</strong> al final para
+                    actualizar el inventario y el historial.
+                  </div>
+                )}
+                {notePackingRevisions.length > 0 && (
+                  <div
+                    style={{
+                      backgroundColor: '#FEF2F2',
+                      border: '2px solid #DC2626',
+                      borderRadius: '10px',
+                      padding: '14px',
+                      marginBottom: '16px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        color: '#991B1B',
+                        fontWeight: '900',
+                        fontSize: '14px',
+                      }}
+                    >
+                      <AlertTriangle size={18} color="#DC2626" />
+                      <span>
+                        Revisión de Embalaje Pendiente (
+                        {notePackingRevisions.length})
+                      </span>
+                    </div>
+                    {notePackingRevisions.map((rev) => (
+                      <div
+                        key={rev.id}
+                        style={{
+                          backgroundColor: '#FFFFFF',
+                          border: '1px solid #FCA5A5',
+                          borderRadius: '8px',
+                          padding: '12px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: '6px',
+                          }}
+                        >
+                          <div
+                            style={{
+                              fontSize: '13px',
+                              fontWeight: '800',
+                              color: '#111827',
+                            }}
+                          >
+                            Producto original: [{rev.original_product_code}]{' '}
+                            {rev.original_product_description} (Pedido:{' '}
+                            {rev.original_qty} und.)
+                          </div>
+                          <span style={{ fontSize: '11px', color: '#6B7280' }}>
+                            Reportado por:{' '}
+                            <strong>
+                              {rev.reported_by_name || 'Embalaje'}
+                            </strong>{' '}
+                            · {new Date(rev.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                        {rev.issue_type === 'sin_existencia' ? (
+                          <div
+                            style={{
+                              fontSize: '12px',
+                              color: '#991B1B',
+                              backgroundColor: '#FEF2F2',
+                              padding: '8px 10px',
+                              borderRadius: '6px',
+                              lineHeight: '1.45',
+                            }}
+                          >
+                            <div>
+                              <strong>Motivo:</strong> No hay existencia
+                              suficiente en almacén.
+                            </div>
+                            <div>
+                              <strong>Existencia física reportada:</strong>{' '}
+                              {rev.available_qty} und. (de {rev.original_qty}{' '}
+                              pedidas).
+                            </div>
+                            <div>
+                              <strong>Acción al aplicar:</strong> Ajusta la N.E.
+                              a <strong>{rev.available_qty} und.</strong>
+                              {Number(rev.available_qty) === 0
+                                ? ' (elimina la línea)'
+                                : ''}
+                              , pone el inventario de este producto en{' '}
+                              <strong>0</strong>, recalcula totales y actualiza
+                              el historial.
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              fontSize: '12px',
+                              color: '#92400E',
+                              backgroundColor: '#FFFBEB',
+                              padding: '8px 10px',
+                              borderRadius: '6px',
+                              lineHeight: '1.45',
+                            }}
+                          >
+                            <div>
+                              <strong>Motivo:</strong> Sustitución de producto.
+                            </div>
+                            <div>
+                              <strong>Producto sustituto:</strong> [
+                              {rev.substitute_product_code}]{' '}
+                              {rev.substitute_product_description} —{' '}
+                              <strong>{rev.substitute_qty} und.</strong>
+                            </div>
+                            <div>
+                              <strong>Situación del producto original:</strong>{' '}
+                              {Number(rev.available_qty) >= 0
+                                ? `No hay existencia suficiente. Al aplicar, el inventario del original se actualizará a ${rev.available_qty} und.`
+                                : `Sí hay existencia (sustitución por otro motivo). Al aplicar, se restaurarán ${rev.original_qty} und. al inventario del original.`}
+                            </div>
+                            <div>
+                              <strong>Acción al aplicar:</strong> Reemplaza el
+                              producto en la N.E., descuenta{' '}
+                              {rev.substitute_qty} und. del sustituto, recalcula
+                              totales y actualiza el historial.
+                            </div>
+                          </div>
+                        )}
+                        {rev.notes && (
+                          <div
+                            style={{
+                              fontSize: '11px',
+                              color: '#374151',
+                              backgroundColor: '#F3F4F6',
+                              padding: '6px 8px',
+                              borderRadius: '6px',
+                            }}
+                          >
+                            <strong>Observación del embalador:</strong>{' '}
+                            {rev.notes}
+                          </div>
+                        )}
+                        <div
+                          style={{
+                            display: 'flex',
+                            gap: '8px',
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleApplyPackingRevision(rev, editingNote)
+                            }
+                            disabled={loading}
+                            style={{
+                              padding: '8px 14px',
+                              backgroundColor: '#DC2626',
+                              color: '#FFFFFF',
+                              border: 'none',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              fontWeight: '800',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Aplicar Cambios a N.E. e Inventario (0)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDiscardPackingRevision(rev.id)}
+                            disabled={loading}
+                            style={{
+                              padding: '8px 12px',
+                              backgroundColor: '#F3F4F6',
+                              color: '#374151',
+                              border: '1px solid #D1D5DB',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              fontWeight: '700',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Descartar
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div
                   style={{
                     display: 'flex',
@@ -14013,38 +15410,38 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                             '53.38'
                         );
                         return (
-                        <tr
-                          key={`vale-${v.id}`}
-                          style={{ borderBottom: '1px solid #e5e7eb' }}
-                        >
-                          <td style={{ padding: '8px' }}>
-                            {new Date(v.created_at).toLocaleDateString()}
-                          </td>
-                          <td style={{ padding: '8px', fontWeight: 'bold' }}>
-                            {v.order_id
-                              ? `Descuento de la nota ${neNum || 'asociada'}`
-                              : 'Vale Independiente'}
-                          </td>
-                          <td
-                            style={{
-                              padding: '8px',
-                              textAlign: 'center',
-                              fontWeight: 'bold',
-                            }}
+                          <tr
+                            key={`vale-${v.id}`}
+                            style={{ borderBottom: '1px solid #e5e7eb' }}
                           >
-                            {getDiscountPercent(valeMode)}%
-                          </td>
-                          <td
-                            style={{
-                              padding: '8px',
-                              textAlign: 'right',
-                              fontWeight: 'bold',
-                              color: '#dc2626',
-                            }}
-                          >
-                            -${Number(v.requested_amount_usd).toFixed(2)}
-                          </td>
-                        </tr>
+                            <td style={{ padding: '8px' }}>
+                              {new Date(v.created_at).toLocaleDateString()}
+                            </td>
+                            <td style={{ padding: '8px', fontWeight: 'bold' }}>
+                              {v.order_id
+                                ? `Descuento de la nota ${neNum || 'asociada'}`
+                                : 'Vale Independiente'}
+                            </td>
+                            <td
+                              style={{
+                                padding: '8px',
+                                textAlign: 'center',
+                                fontWeight: 'bold',
+                              }}
+                            >
+                              {getDiscountPercent(valeMode)}%
+                            </td>
+                            <td
+                              style={{
+                                padding: '8px',
+                                textAlign: 'right',
+                                fontWeight: 'bold',
+                                color: '#dc2626',
+                              }}
+                            >
+                              -${Number(v.requested_amount_usd).toFixed(2)}
+                            </td>
+                          </tr>
                         );
                       })}
                       {settlementModalData.penalties?.map((pen) => {
@@ -14924,7 +16321,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                         —{' '}
                         {Array.isArray(notif.notes_breakdown) &&
                         notif.notes_breakdown.length > 0
-                          ? `${notif.notes_breakdown.length} N.E. (#${notif.notes_breakdown
+                          ? `${
+                              notif.notes_breakdown.length
+                            } N.E. (#${notif.notes_breakdown
                               .map((b) => b.transaction_number || 'S/N')
                               .join(', #')})`
                           : `N.E. #${notif.order?.transaction_number || 'S/N'}`}
@@ -14964,1152 +16363,1336 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         </div>
       </div>
       {/* MODAL VER DETALLE NOTIFICACIÓN */}
-      {viewNotifModalData && (() => {
-        const {
-          saldoAnterior,
-          abonoActual,
-          totalDisponible,
-          totalAsignado,
-          saldoRestanteCliente,
-        } = getNotifTotalsSummary(
-          viewNotifModalData,
-          notifReviewNotes,
-          notifClientCredit
-        );
-        const clientDisplay =
-          viewNotifModalData.client?.name ||
-          viewNotifModalData.client_name ||
-          viewNotifModalData.order?.client?.name ||
-          'N/A';
+      {viewNotifModalData &&
+        (() => {
+          const {
+            saldoAnterior,
+            abonoActual,
+            totalDisponible,
+            totalAsignado,
+            saldoRestanteCliente,
+          } = getNotifTotalsSummary(
+            viewNotifModalData,
+            notifReviewNotes,
+            notifClientCredit
+          );
+          const clientDisplay =
+            viewNotifModalData.client?.name ||
+            viewNotifModalData.client_name ||
+            viewNotifModalData.order?.client?.name ||
+            'N/A';
 
-        return (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            backgroundColor: 'rgba(0,0,0,0.6)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 1500,
-            padding: '16px',
-          }}
-        >
-          <div
-            style={{
-              backgroundColor: duplicateWarning ? '#fef2f2' : '#ffffff',
-              border: duplicateWarning ? '2px solid #dc2626' : 'none',
-              borderRadius: '12px',
-              width: '100%',
-              maxWidth: '760px',
-              maxHeight: '90vh',
-              overflowY: 'auto',
-              padding: '24px',
-              boxShadow: '0 10px 40px rgba(0,0,0,0.3)',
-            }}
-          >
+          return (
             <div
               style={{
+                position: 'fixed',
+                inset: 0,
+                backgroundColor: 'rgba(0,0,0,0.6)',
                 display: 'flex',
-                justifyContent: 'space-between',
                 alignItems: 'center',
-                marginBottom: '16px',
-                borderBottom: duplicateWarning
-                  ? '1px solid #fecaca'
-                  : '1px solid #e5e7eb',
-                paddingBottom: '12px',
+                justifyContent: 'center',
+                zIndex: 1500,
+                padding: '16px',
               }}
             >
-              <h3
-                style={{
-                  margin: 0,
-                  fontSize: '16px',
-                  fontWeight: '900',
-                  color: duplicateWarning ? '#991b1b' : '#111827',
-                }}
-              >
-                Revisión Detallada de Abono
-              </h3>
-              <button
-                onClick={() => {
-                  setViewNotifModalData(null);
-                  setNotifReviewNotes([]);
-                  setDuplicateWarning(null);
-                }}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
-                }}
-              >
-                <X size={20} />
-              </button>
-            </div>
-            {duplicateWarning && (
               <div
                 style={{
-                  backgroundColor: '#fee2e2',
-                  border: '1px solid #fca5a5',
-                  borderRadius: '6px',
-                  padding: '12px',
-                  marginBottom: '16px',
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  gap: '10px',
+                  backgroundColor: duplicateWarning ? '#fef2f2' : '#ffffff',
+                  border: duplicateWarning ? '2px solid #dc2626' : 'none',
+                  borderRadius: '12px',
+                  width: '100%',
+                  maxWidth: '760px',
+                  maxHeight: '90vh',
+                  overflowY: 'auto',
+                  padding: '24px',
+                  boxShadow: '0 10px 40px rgba(0,0,0,0.3)',
                 }}
               >
-                <style>{`@keyframes apifenixPulseWarn { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.35); } }`}</style>
                 <div
                   style={{
-                    width: '28px',
-                    height: '28px',
-                    flexShrink: 0,
                     display: 'flex',
+                    justifyContent: 'space-between',
                     alignItems: 'center',
-                    justifyContent: 'center',
+                    marginBottom: '16px',
+                    borderBottom: duplicateWarning
+                      ? '1px solid #fecaca'
+                      : '1px solid #e5e7eb',
+                    paddingBottom: '12px',
                   }}
                 >
-                  <span
+                  <h3
                     style={{
-                      display: 'inline-block',
-                      fontSize: '18px',
-                      lineHeight: 1,
-                      animation: 'apifenixPulseWarn 1.1s ease-in-out infinite',
+                      margin: 0,
+                      fontSize: '16px',
+                      fontWeight: '900',
+                      color: duplicateWarning ? '#991b1b' : '#111827',
                     }}
                   >
-                    ⚠️
-                  </span>
+                    Revisión Detallada de Abono
+                  </h3>
+                  <button
+                    onClick={() => {
+                      setViewNotifModalData(null);
+                      setNotifReviewNotes([]);
+                      setDuplicateWarning(null);
+                    }}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <X size={20} />
+                  </button>
                 </div>
-                <div style={{ fontSize: '12px', color: '#991b1b', flex: 1 }}>
-                  <strong>PAGO DUPLICADO DETECTADO</strong>
-                  <p style={{ margin: '4px 0 6px 0' }}>
-                    Ya existe un pago con este monto y referencia registrado el{' '}
-                    <strong>{duplicateWarning.date}</strong>
-                    {duplicateWarning.client_name
-                      ? ` (${duplicateWarning.client_name} — Folio #${duplicateWarning.transaction_folio || 'N/A'})`
-                      : ''}.
-                  </p>
-                  {duplicateWarning.receipt_image_url ? (
+                {duplicateWarning && (
+                  <div
+                    style={{
+                      backgroundColor: '#fee2e2',
+                      border: '1px solid #fca5a5',
+                      borderRadius: '6px',
+                      padding: '12px',
+                      marginBottom: '16px',
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: '10px',
+                    }}
+                  >
+                    <style>{`@keyframes apifenixPulseWarn { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.35); } }`}</style>
+                    <div
+                      style={{
+                        width: '28px',
+                        height: '28px',
+                        flexShrink: 0,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: 'inline-block',
+                          fontSize: '18px',
+                          lineHeight: 1,
+                          animation:
+                            'apifenixPulseWarn 1.1s ease-in-out infinite',
+                        }}
+                      >
+                        ⚠️
+                      </span>
+                    </div>
+                    <div
+                      style={{ fontSize: '12px', color: '#991b1b', flex: 1 }}
+                    >
+                      <strong>PAGO DUPLICADO DETECTADO</strong>
+                      <p style={{ margin: '4px 0 6px 0' }}>
+                        Ya existe un pago con este monto y referencia registrado
+                        el <strong>{duplicateWarning.date}</strong>
+                        {duplicateWarning.client_name
+                          ? ` (${duplicateWarning.client_name} — Folio #${
+                              duplicateWarning.transaction_folio || 'N/A'
+                            })`
+                          : ''}
+                        .
+                      </p>
+                      {duplicateWarning.receipt_image_url ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setImagePreviewModal(
+                              duplicateWarning.receipt_image_url
+                            )
+                          }
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            padding: '5px 10px',
+                            backgroundColor: '#FFFFFF',
+                            color: '#DC2626',
+                            border: '1px solid #FCA5A5',
+                            borderRadius: '6px',
+                            fontSize: '11px',
+                            fontWeight: '700',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <ImageIcon size={13} /> Ver Comprobante Duplicado
+                        </button>
+                      ) : (
+                        <span style={{ fontSize: '11px', fontStyle: 'italic' }}>
+                          El registro previo no tiene comprobante adjunto.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {(() => {
+                  const isBsMethod =
+                    viewNotifModalData.payment_method === 'Pago Móvil' ||
+                    viewNotifModalData.payment_method === 'Transferencia Bs';
+                  return (
+                    <>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns:
+                            'repeat(auto-fit, minmax(155px, 1fr))',
+                          gap: '12px',
+                          fontSize: '13px',
+                          backgroundColor: '#F9FAFB',
+                          padding: '12px',
+                          borderRadius: '8px',
+                          border: '1px solid #E5E7EB',
+                          marginBottom: '14px',
+                        }}
+                      >
+                        <div>
+                          <span
+                            style={{
+                              color: '#6b7280',
+                              fontSize: '11px',
+                              display: 'block',
+                            }}
+                          >
+                            CLIENTE
+                          </span>
+                          <strong>{clientDisplay}</strong>
+                        </div>
+                        <div>
+                          <span
+                            style={{
+                              color: '#6b7280',
+                              fontSize: '11px',
+                              display: 'block',
+                            }}
+                          >
+                            VENDEDOR
+                          </span>
+                          <strong>
+                            {viewNotifModalData.seller?.full_name || 'N/A'}
+                          </strong>
+                        </div>
+
+                        <div>
+                          <span
+                            style={{
+                              color: '#6b7280',
+                              fontSize: '11px',
+                              display: 'block',
+                            }}
+                          >
+                            FECHA PAGO
+                          </span>
+                          {notifEditMode ? (
+                            <input
+                              type="date"
+                              max={getLocalTodayDate()}
+                              value={viewNotifModalData.payment_date || ''}
+                              onChange={(e) =>
+                                setViewNotifModalData({
+                                  ...viewNotifModalData,
+                                  payment_date: e.target.value,
+                                })
+                              }
+                              style={{
+                                width: '100%',
+                                padding: '5px 6px',
+                                borderRadius: '6px',
+                                border: '1px solid #D1D5DB',
+                                fontSize: '12px',
+                                boxSizing: 'border-box',
+                              }}
+                            />
+                          ) : (
+                            <strong>
+                              {viewNotifModalData.payment_date || 'N/A'}
+                            </strong>
+                          )}
+                        </div>
+
+                        <div>
+                          <span
+                            style={{
+                              color: '#6b7280',
+                              fontSize: '11px',
+                              display: 'block',
+                            }}
+                          >
+                            MÉTODO
+                          </span>
+                          {notifEditMode ? (
+                            <select
+                              value={viewNotifModalData.payment_method || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                const nextIsBs =
+                                  val === 'Pago Móvil' ||
+                                  val === 'Transferencia Bs';
+                                let nextRef =
+                                  viewNotifModalData.reference_number || '';
+                                if (val === 'Efectivo $') {
+                                  nextRef = '';
+                                } else if (val !== 'Zelle') {
+                                  nextRef = String(nextRef)
+                                    .replace(/\D/g, '')
+                                    .slice(0, 4);
+                                }
+                                setViewNotifModalData({
+                                  ...viewNotifModalData,
+                                  payment_method: val,
+                                  reference_number: nextRef,
+                                  exchange_rate: nextIsBs
+                                    ? viewNotifModalData.exchange_rate || ''
+                                    : null,
+                                  amount_bs: nextIsBs
+                                    ? viewNotifModalData.amount_bs || ''
+                                    : null,
+                                  origin_bank: nextIsBs
+                                    ? viewNotifModalData.origin_bank || ''
+                                    : null,
+                                  destination_bank: nextIsBs
+                                    ? viewNotifModalData.destination_bank || ''
+                                    : null,
+                                  amount_usd: nextIsBs
+                                    ? Number(viewNotifModalData.exchange_rate) >
+                                        0 &&
+                                      Number(viewNotifModalData.amount_bs) > 0
+                                      ? (
+                                          Number(viewNotifModalData.amount_bs) /
+                                          Number(
+                                            viewNotifModalData.exchange_rate
+                                          )
+                                        ).toFixed(2)
+                                      : ''
+                                    : viewNotifModalData.amount_usd,
+                                });
+                              }}
+                              style={{
+                                width: '100%',
+                                padding: '5px 6px',
+                                borderRadius: '6px',
+                                border: '1px solid #D1D5DB',
+                                fontSize: '12px',
+                                backgroundColor: '#FFFFFF',
+                              }}
+                            >
+                              <option value="">-- Método --</option>
+                              <option value="Efectivo $">Efectivo ($)</option>
+                              <option value="Binance">Binance</option>
+                              <option value="Zelle">Zelle</option>
+                              <option value="Pago Móvil">
+                                Pago Móvil (Bs)
+                              </option>
+                              <option value="Transferencia Bs">
+                                Transferencia Bs
+                              </option>
+                            </select>
+                          ) : (
+                            <strong>
+                              {viewNotifModalData.payment_method || 'N/A'}
+                            </strong>
+                          )}
+                        </div>
+
+                        {isBsMethod && (
+                          <>
+                            <div>
+                              <span
+                                style={{
+                                  color: '#6b7280',
+                                  fontSize: '11px',
+                                  display: 'block',
+                                }}
+                              >
+                                TASA (Bs/$)
+                              </span>
+                              {notifEditMode ? (
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0.01"
+                                  value={viewNotifModalData.exchange_rate || ''}
+                                  onChange={(e) => {
+                                    const tasaRaw = e.target.value;
+                                    const tasaNum = parseFloat(tasaRaw);
+                                    const bsNum = parseFloat(
+                                      viewNotifModalData.amount_bs
+                                    );
+                                    const calcUsd =
+                                      tasaNum > 0 && bsNum > 0
+                                        ? (bsNum / tasaNum).toFixed(2)
+                                        : '';
+                                    setViewNotifModalData({
+                                      ...viewNotifModalData,
+                                      exchange_rate: tasaRaw,
+                                      amount_usd: calcUsd,
+                                    });
+                                  }}
+                                  style={{
+                                    width: '100%',
+                                    padding: '5px 6px',
+                                    borderRadius: '6px',
+                                    border: '1px solid #D1D5DB',
+                                    fontSize: '12px',
+                                    boxSizing: 'border-box',
+                                  }}
+                                />
+                              ) : (
+                                <strong style={{ color: '#1E40AF' }}>
+                                  {Number(
+                                    viewNotifModalData.exchange_rate || 0
+                                  ).toFixed(2)}{' '}
+                                  Bs/$
+                                </strong>
+                              )}
+                            </div>
+                            <div>
+                              <span
+                                style={{
+                                  color: '#6b7280',
+                                  fontSize: '11px',
+                                  display: 'block',
+                                }}
+                              >
+                                MONTO EN Bs
+                              </span>
+                              {notifEditMode ? (
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0.01"
+                                  value={viewNotifModalData.amount_bs || ''}
+                                  onChange={(e) => {
+                                    const bsRaw = e.target.value;
+                                    const bsNum = parseFloat(bsRaw);
+                                    const tasaNum = parseFloat(
+                                      viewNotifModalData.exchange_rate
+                                    );
+                                    const calcUsd =
+                                      tasaNum > 0 && bsNum > 0
+                                        ? (bsNum / tasaNum).toFixed(2)
+                                        : '';
+                                    setViewNotifModalData({
+                                      ...viewNotifModalData,
+                                      amount_bs: bsRaw,
+                                      amount_usd: calcUsd,
+                                    });
+                                  }}
+                                  style={{
+                                    width: '100%',
+                                    padding: '5px 6px',
+                                    borderRadius: '6px',
+                                    border: '1px solid #D1D5DB',
+                                    fontSize: '12px',
+                                    boxSizing: 'border-box',
+                                  }}
+                                />
+                              ) : (
+                                <strong style={{ color: '#1E40AF' }}>
+                                  {Number(
+                                    viewNotifModalData.amount_bs || 0
+                                  ).toFixed(2)}{' '}
+                                  Bs
+                                </strong>
+                              )}
+                            </div>
+                            <div>
+                              <span
+                                style={{
+                                  color: '#6b7280',
+                                  fontSize: '11px',
+                                  display: 'block',
+                                }}
+                              >
+                                CUENTA ORIGEN
+                              </span>
+                              {notifEditMode ? (
+                                <select
+                                  value={viewNotifModalData.origin_bank || ''}
+                                  onChange={(e) =>
+                                    setViewNotifModalData({
+                                      ...viewNotifModalData,
+                                      origin_bank: e.target.value,
+                                    })
+                                  }
+                                  style={{
+                                    width: '100%',
+                                    padding: '5px 6px',
+                                    borderRadius: '6px',
+                                    border: '1px solid #D1D5DB',
+                                    fontSize: '11px',
+                                    backgroundColor: '#FFFFFF',
+                                  }}
+                                >
+                                  <option value="">-- Banco origen --</option>
+                                  {VENEZUELAN_BANKS.map((b) => (
+                                    <option key={`v-orig-${b}`} value={b}>
+                                      {b}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <strong>
+                                  {viewNotifModalData.origin_bank || 'N/A'}
+                                </strong>
+                              )}
+                            </div>
+                            <div>
+                              <span
+                                style={{
+                                  color: '#6b7280',
+                                  fontSize: '11px',
+                                  display: 'block',
+                                }}
+                              >
+                                CUENTA DESTINO
+                              </span>
+                              {notifEditMode ? (
+                                <select
+                                  value={
+                                    viewNotifModalData.destination_bank || ''
+                                  }
+                                  onChange={(e) =>
+                                    setViewNotifModalData({
+                                      ...viewNotifModalData,
+                                      destination_bank: e.target.value,
+                                    })
+                                  }
+                                  style={{
+                                    width: '100%',
+                                    padding: '5px 6px',
+                                    borderRadius: '6px',
+                                    border: '1px solid #D1D5DB',
+                                    fontSize: '11px',
+                                    backgroundColor: '#FFFFFF',
+                                  }}
+                                >
+                                  <option value="">-- Banco destino --</option>
+                                  {VENEZUELAN_BANKS.map((b) => (
+                                    <option key={`v-dest-${b}`} value={b}>
+                                      {b}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <strong>
+                                  {viewNotifModalData.destination_bank || 'N/A'}
+                                </strong>
+                              )}
+                            </div>
+                          </>
+                        )}
+
+                        <div>
+                          <span
+                            style={{
+                              color: '#6b7280',
+                              fontSize: '11px',
+                              display: 'block',
+                            }}
+                          >
+                            MONTO PAGO ($)
+                          </span>
+                          {notifEditMode && !isBsMethod ? (
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0.01"
+                              value={viewNotifModalData.amount_usd || ''}
+                              onChange={(e) =>
+                                setViewNotifModalData({
+                                  ...viewNotifModalData,
+                                  amount_usd: e.target.value,
+                                })
+                              }
+                              style={{
+                                width: '100%',
+                                padding: '5px 6px',
+                                borderRadius: '6px',
+                                border: '1px solid #D1D5DB',
+                                fontSize: '12px',
+                                fontWeight: '700',
+                                boxSizing: 'border-box',
+                              }}
+                            />
+                          ) : (
+                            <strong
+                              style={{
+                                fontSize: '15px',
+                                color: duplicateWarning ? '#dc2626' : '#059669',
+                              }}
+                            >
+                              ${abonoActual.toFixed(2)}
+                            </strong>
+                          )}
+                        </div>
+
+                        <div>
+                          <span
+                            style={{
+                              color: '#6b7280',
+                              fontSize: '11px',
+                              display: 'block',
+                            }}
+                          >
+                            N° REFERENCIA
+                          </span>
+                          {notifEditMode ? (
+                            <input
+                              type="text"
+                              inputMode={
+                                viewNotifModalData.payment_method === 'Zelle'
+                                  ? 'text'
+                                  : 'numeric'
+                              }
+                              maxLength={4}
+                              value={viewNotifModalData.reference_number || ''}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const formatted =
+                                  viewNotifModalData.payment_method === 'Zelle'
+                                    ? raw
+                                        .replace(/[^a-zA-Z0-9]/g, '')
+                                        .toUpperCase()
+                                        .slice(0, 4)
+                                    : raw.replace(/\D/g, '').slice(0, 4);
+                                setViewNotifModalData({
+                                  ...viewNotifModalData,
+                                  reference_number: formatted,
+                                });
+                              }}
+                              placeholder={
+                                viewNotifModalData.payment_method ===
+                                'Efectivo $'
+                                  ? 'Opcional'
+                                  : '4 car.'
+                              }
+                              style={{
+                                width: '100%',
+                                padding: '5px 6px',
+                                borderRadius: '6px',
+                                border: '1px solid #D1D5DB',
+                                fontSize: '12px',
+                                fontFamily: 'monospace',
+                                boxSizing: 'border-box',
+                              }}
+                            />
+                          ) : (
+                            <strong
+                              style={{
+                                fontFamily: 'monospace',
+                                color: duplicateWarning ? '#dc2626' : '#111827',
+                              }}
+                            >
+                              {viewNotifModalData.reference_number || 'S/R'}
+                            </strong>
+                          )}
+                        </div>
+                      </div>
+                      {notifEditMode && (
+                        <div style={{ marginBottom: '12px' }}>
+                          <span
+                            style={{
+                              color: '#6b7280',
+                              fontSize: '11px',
+                              display: 'block',
+                              marginBottom: '4px',
+                            }}
+                          >
+                            NOTA / OBSERVACIÓN
+                          </span>
+                          <input
+                            type="text"
+                            value={viewNotifModalData.user_note || ''}
+                            onChange={(e) =>
+                              setViewNotifModalData({
+                                ...viewNotifModalData,
+                                user_note: e.target.value,
+                              })
+                            }
+                            placeholder="Observación del abono..."
+                            style={{
+                              width: '100%',
+                              padding: '6px 8px',
+                              borderRadius: '6px',
+                              border: '1px solid #D1D5DB',
+                              fontSize: '12px',
+                              boxSizing: 'border-box',
+                            }}
+                          />
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+
+                {(viewNotifModalData.user_note ||
+                  viewNotifModalData.receipt_image_url) && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '10px',
+                      marginBottom: '14px',
+                      padding: '10px 12px',
+                      backgroundColor: '#FFFBEB',
+                      border: '1px solid #FDE68A',
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                    }}
+                  >
+                    <div>
+                      {viewNotifModalData.user_note && (
+                        <span>
+                          <strong>Nota del vendedor:</strong> "
+                          {viewNotifModalData.user_note}"
+                        </span>
+                      )}
+                    </div>
+                    {viewNotifModalData.receipt_image_url && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setImagePreviewModal(
+                            viewNotifModalData.receipt_image_url
+                          )
+                        }
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          padding: '6px 12px',
+                          backgroundColor: '#eff6ff',
+                          color: '#1d4ed8',
+                          border: '1px solid #bfdbfe',
+                          borderRadius: '6px',
+                          fontSize: '12px',
+                          fontWeight: '600',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <ImageIcon size={14} /> Ver Comprobante
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+                    gap: '8px',
+                    padding: '10px 12px',
+                    backgroundColor: '#F8FAFC',
+                    border: '1px solid #CBD5E1',
+                    borderRadius: '8px',
+                    marginBottom: '14px',
+                    fontSize: '12px',
+                  }}
+                >
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '10px',
+                        color: '#64748B',
+                        fontWeight: '700',
+                      }}
+                    >
+                      SALDO ANTERIOR
+                    </div>
+                    <strong style={{ fontSize: '15px', color: '#059669' }}>
+                      ${saldoAnterior.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '10px',
+                        color: '#64748B',
+                        fontWeight: '700',
+                      }}
+                    >
+                      ABONO ACTUAL
+                    </div>
+                    <strong style={{ fontSize: '15px', color: '#0F172A' }}>
+                      ${abonoActual.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '10px',
+                        color: '#64748B',
+                        fontWeight: '700',
+                      }}
+                    >
+                      TOTAL DISPONIBLE
+                    </div>
+                    <strong style={{ fontSize: '15px', color: '#1E40AF' }}>
+                      ${totalDisponible.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '10px',
+                        color: '#64748B',
+                        fontWeight: '700',
+                      }}
+                    >
+                      ASIGNADO A NOTAS
+                    </div>
+                    <strong style={{ fontSize: '15px', color: '#2563EB' }}>
+                      ${totalAsignado.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '10px',
+                        color: '#64748B',
+                        fontWeight: '700',
+                      }}
+                    >
+                      SALDO A GUARDAR
+                    </div>
+                    <strong
+                      style={{
+                        fontSize: '15px',
+                        color: saldoRestanteCliente > 0 ? '#16A34A' : '#64748B',
+                      }}
+                    >
+                      ${saldoRestanteCliente.toFixed(2)}
+                    </strong>
+                  </div>
+                </div>
+
+                {saldoRestanteCliente > 0.009 && (
+                  <div
+                    style={{
+                      backgroundColor: '#ECFDF5',
+                      border: '1px solid #6EE7B7',
+                      color: '#065F46',
+                      padding: '8px 12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: '700',
+                      marginBottom: '12px',
+                    }}
+                  >
+                    ℹ️ Quedará un saldo pendiente/a favor del cliente de{' '}
+                    <strong>${saldoRestanteCliente.toFixed(2)}</strong> sin
+                    asignar al aprobar este abono.
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '8px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: '13px',
+                        fontWeight: '800',
+                        color: '#111827',
+                      }}
+                    >
+                      {notifEditMode
+                        ? `Todas las notas abiertas del cliente (${notifReviewNotes.length})`
+                        : `Notas incluidas en la solicitud (${
+                            notifReviewNotes.filter((n) => n.selected !== false)
+                              .length
+                          })`}
+                    </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        setImagePreviewModal(duplicateWarning.receipt_image_url)
-                      }
+                      onClick={() => setNotifEditMode((prev) => !prev)}
                       style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
                         padding: '5px 10px',
-                        backgroundColor: '#FFFFFF',
-                        color: '#DC2626',
-                        border: '1px solid #FCA5A5',
+                        backgroundColor: notifEditMode ? '#111827' : '#EFF6FF',
+                        color: notifEditMode ? '#FFFFFF' : '#1D4ED8',
+                        border: '1px solid #BFDBFE',
                         borderRadius: '6px',
                         fontSize: '11px',
                         fontWeight: '700',
                         cursor: 'pointer',
                       }}
                     >
-                      <ImageIcon size={13} /> Ver Comprobante Duplicado
+                      {notifEditMode
+                        ? '✓ Editando Solicitud'
+                        : '✏️ Editar Solicitud (Ver todas las notas)'}
                     </button>
-                  ) : (
-                    <span style={{ fontSize: '11px', fontStyle: 'italic' }}>
-                      El registro previo no tiene comprobante adjunto.
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {(() => {
-              const isBsMethod =
-                viewNotifModalData.payment_method === 'Pago Móvil' ||
-                viewNotifModalData.payment_method === 'Transferencia Bs';
-              return (
-                <>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))',
-                      gap: '12px',
-                      fontSize: '13px',
-                      backgroundColor: '#F9FAFB',
-                      padding: '12px',
-                      borderRadius: '8px',
-                      border: '1px solid #E5E7EB',
-                      marginBottom: '14px',
-                    }}
-                  >
-                    <div>
-                      <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                        CLIENTE
-                      </span>
-                      <strong>{clientDisplay}</strong>
-                    </div>
-                    <div>
-                      <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                        VENDEDOR
-                      </span>
-                      <strong>{viewNotifModalData.seller?.full_name || 'N/A'}</strong>
-                    </div>
-
-                    <div>
-                      <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                        FECHA PAGO
-                      </span>
-                      {notifEditMode ? (
-                        <input
-                          type="date"
-                          max={getLocalTodayDate()}
-                          value={viewNotifModalData.payment_date || ''}
-                          onChange={(e) =>
-                            setViewNotifModalData({
-                              ...viewNotifModalData,
-                              payment_date: e.target.value,
-                            })
-                          }
-                          style={{
-                            width: '100%',
-                            padding: '5px 6px',
-                            borderRadius: '6px',
-                            border: '1px solid #D1D5DB',
-                            fontSize: '12px',
-                            boxSizing: 'border-box',
-                          }}
-                        />
-                      ) : (
-                        <strong>{viewNotifModalData.payment_date || 'N/A'}</strong>
-                      )}
-                    </div>
-
-                    <div>
-                      <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                        MÉTODO
-                      </span>
-                      {notifEditMode ? (
-                        <select
-                          value={viewNotifModalData.payment_method || ''}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            const nextIsBs =
-                              val === 'Pago Móvil' ||
-                              val === 'Transferencia Bs';
-                            let nextRef = viewNotifModalData.reference_number || '';
-                            if (val === 'Efectivo $') {
-                              nextRef = '';
-                            } else if (val !== 'Zelle') {
-                              nextRef = String(nextRef)
-                                .replace(/\D/g, '')
-                                .slice(0, 4);
-                            }
-                            setViewNotifModalData({
-                              ...viewNotifModalData,
-                              payment_method: val,
-                              reference_number: nextRef,
-                              exchange_rate: nextIsBs
-                                ? viewNotifModalData.exchange_rate || ''
-                                : null,
-                              amount_bs: nextIsBs
-                                ? viewNotifModalData.amount_bs || ''
-                                : null,
-                              origin_bank: nextIsBs
-                                ? viewNotifModalData.origin_bank || ''
-                                : null,
-                              destination_bank: nextIsBs
-                                ? viewNotifModalData.destination_bank || ''
-                                : null,
-                              amount_usd: nextIsBs
-                                ? Number(viewNotifModalData.exchange_rate) > 0 &&
-                                  Number(viewNotifModalData.amount_bs) > 0
-                                  ? (
-                                      Number(viewNotifModalData.amount_bs) /
-                                      Number(viewNotifModalData.exchange_rate)
-                                    ).toFixed(2)
-                                  : ''
-                                : viewNotifModalData.amount_usd,
-                            });
-                          }}
-                          style={{
-                            width: '100%',
-                            padding: '5px 6px',
-                            borderRadius: '6px',
-                            border: '1px solid #D1D5DB',
-                            fontSize: '12px',
-                            backgroundColor: '#FFFFFF',
-                          }}
-                        >
-                          <option value="">-- Método --</option>
-                          <option value="Efectivo $">Efectivo ($)</option>
-                          <option value="Binance">Binance</option>
-                          <option value="Zelle">Zelle</option>
-                          <option value="Pago Móvil">Pago Móvil (Bs)</option>
-                          <option value="Transferencia Bs">
-                            Transferencia Bs
-                          </option>
-                        </select>
-                      ) : (
-                        <strong>{viewNotifModalData.payment_method || 'N/A'}</strong>
-                      )}
-                    </div>
-
-                    {isBsMethod && (
-                      <>
-                        <div>
-                          <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                            TASA (Bs/$)
-                          </span>
-                          {notifEditMode ? (
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0.01"
-                              value={viewNotifModalData.exchange_rate || ''}
-                              onChange={(e) => {
-                                const tasaRaw = e.target.value;
-                                const tasaNum = parseFloat(tasaRaw);
-                                const bsNum = parseFloat(
-                                  viewNotifModalData.amount_bs
-                                );
-                                const calcUsd =
-                                  tasaNum > 0 && bsNum > 0
-                                    ? (bsNum / tasaNum).toFixed(2)
-                                    : '';
-                                setViewNotifModalData({
-                                  ...viewNotifModalData,
-                                  exchange_rate: tasaRaw,
-                                  amount_usd: calcUsd,
-                                });
-                              }}
-                              style={{
-                                width: '100%',
-                                padding: '5px 6px',
-                                borderRadius: '6px',
-                                border: '1px solid #D1D5DB',
-                                fontSize: '12px',
-                                boxSizing: 'border-box',
-                              }}
-                            />
-                          ) : (
-                            <strong style={{ color: '#1E40AF' }}>
-                              {Number(viewNotifModalData.exchange_rate || 0).toFixed(2)} Bs/$
-                            </strong>
-                          )}
-                        </div>
-                        <div>
-                          <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                            MONTO EN Bs
-                          </span>
-                          {notifEditMode ? (
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0.01"
-                              value={viewNotifModalData.amount_bs || ''}
-                              onChange={(e) => {
-                                const bsRaw = e.target.value;
-                                const bsNum = parseFloat(bsRaw);
-                                const tasaNum = parseFloat(
-                                  viewNotifModalData.exchange_rate
-                                );
-                                const calcUsd =
-                                  tasaNum > 0 && bsNum > 0
-                                    ? (bsNum / tasaNum).toFixed(2)
-                                    : '';
-                                setViewNotifModalData({
-                                  ...viewNotifModalData,
-                                  amount_bs: bsRaw,
-                                  amount_usd: calcUsd,
-                                });
-                              }}
-                              style={{
-                                width: '100%',
-                                padding: '5px 6px',
-                                borderRadius: '6px',
-                                border: '1px solid #D1D5DB',
-                                fontSize: '12px',
-                                boxSizing: 'border-box',
-                              }}
-                            />
-                          ) : (
-                            <strong style={{ color: '#1E40AF' }}>
-                              {Number(viewNotifModalData.amount_bs || 0).toFixed(2)} Bs
-                            </strong>
-                          )}
-                        </div>
-                        <div>
-                          <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                            CUENTA ORIGEN
-                          </span>
-                          {notifEditMode ? (
-                            <select
-                              value={viewNotifModalData.origin_bank || ''}
-                              onChange={(e) =>
-                                setViewNotifModalData({
-                                  ...viewNotifModalData,
-                                  origin_bank: e.target.value,
-                                })
-                              }
-                              style={{
-                                width: '100%',
-                                padding: '5px 6px',
-                                borderRadius: '6px',
-                                border: '1px solid #D1D5DB',
-                                fontSize: '11px',
-                                backgroundColor: '#FFFFFF',
-                              }}
-                            >
-                              <option value="">-- Banco origen --</option>
-                              {VENEZUELAN_BANKS.map((b) => (
-                                <option key={`v-orig-${b}`} value={b}>
-                                  {b}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <strong>{viewNotifModalData.origin_bank || 'N/A'}</strong>
-                          )}
-                        </div>
-                        <div>
-                          <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                            CUENTA DESTINO
-                          </span>
-                          {notifEditMode ? (
-                            <select
-                              value={viewNotifModalData.destination_bank || ''}
-                              onChange={(e) =>
-                                setViewNotifModalData({
-                                  ...viewNotifModalData,
-                                  destination_bank: e.target.value,
-                                })
-                              }
-                              style={{
-                                width: '100%',
-                                padding: '5px 6px',
-                                borderRadius: '6px',
-                                border: '1px solid #D1D5DB',
-                                fontSize: '11px',
-                                backgroundColor: '#FFFFFF',
-                              }}
-                            >
-                              <option value="">-- Banco destino --</option>
-                              {VENEZUELAN_BANKS.map((b) => (
-                                <option key={`v-dest-${b}`} value={b}>
-                                  {b}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <strong>{viewNotifModalData.destination_bank || 'N/A'}</strong>
-                          )}
-                        </div>
-                      </>
-                    )}
-
-                    <div>
-                      <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                        MONTO PAGO ($)
-                      </span>
-                      {notifEditMode && !isBsMethod ? (
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0.01"
-                          value={viewNotifModalData.amount_usd || ''}
-                          onChange={(e) =>
-                            setViewNotifModalData({
-                              ...viewNotifModalData,
-                              amount_usd: e.target.value,
-                            })
-                          }
-                          style={{
-                            width: '100%',
-                            padding: '5px 6px',
-                            borderRadius: '6px',
-                            border: '1px solid #D1D5DB',
-                            fontSize: '12px',
-                            fontWeight: '700',
-                            boxSizing: 'border-box',
-                          }}
-                        />
-                      ) : (
-                        <strong
-                          style={{
-                            fontSize: '15px',
-                            color: duplicateWarning ? '#dc2626' : '#059669',
-                          }}
-                        >
-                          ${abonoActual.toFixed(2)}
-                        </strong>
-                      )}
-                    </div>
-
-                    <div>
-                      <span style={{ color: '#6b7280', fontSize: '11px', display: 'block' }}>
-                        N° REFERENCIA
-                      </span>
-                      {notifEditMode ? (
-                        <input
-                          type="text"
-                          inputMode={
-                            viewNotifModalData.payment_method === 'Zelle'
-                              ? 'text'
-                              : 'numeric'
-                          }
-                          maxLength={4}
-                          value={viewNotifModalData.reference_number || ''}
-                          onChange={(e) => {
-                            const raw = e.target.value;
-                            const formatted =
-                              viewNotifModalData.payment_method === 'Zelle'
-                                ? raw
-                                    .replace(/[^a-zA-Z0-9]/g, '')
-                                    .toUpperCase()
-                                    .slice(0, 4)
-                                : raw.replace(/\D/g, '').slice(0, 4);
-                            setViewNotifModalData({
-                              ...viewNotifModalData,
-                              reference_number: formatted,
-                            });
-                          }}
-                          placeholder={
-                            viewNotifModalData.payment_method === 'Efectivo $'
-                              ? 'Opcional'
-                              : '4 car.'
-                          }
-                          style={{
-                            width: '100%',
-                            padding: '5px 6px',
-                            borderRadius: '6px',
-                            border: '1px solid #D1D5DB',
-                            fontSize: '12px',
-                            fontFamily: 'monospace',
-                            boxSizing: 'border-box',
-                          }}
-                        />
-                      ) : (
-                        <strong
-                          style={{
-                            fontFamily: 'monospace',
-                            color: duplicateWarning ? '#dc2626' : '#111827',
-                          }}
-                        >
-                          {viewNotifModalData.reference_number || 'S/R'}
-                        </strong>
-                      )}
-                    </div>
                   </div>
-                  {notifEditMode && (
-                    <div style={{ marginBottom: '12px' }}>
-                      <span style={{ color: '#6b7280', fontSize: '11px', display: 'block', marginBottom: '4px' }}>
-                        NOTA / OBSERVACIÓN
-                      </span>
-                      <input
-                        type="text"
-                        value={viewNotifModalData.user_note || ''}
-                        onChange={(e) =>
-                          setViewNotifModalData({
-                            ...viewNotifModalData,
-                            user_note: e.target.value,
-                          })
-                        }
-                        placeholder="Observación del abono..."
-                        style={{
-                          width: '100%',
-                          padding: '6px 8px',
-                          borderRadius: '6px',
-                          border: '1px solid #D1D5DB',
-                          fontSize: '12px',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-                  )}
-                </>
-              );
-            })()}
+                  {notifReviewNotes
+                    .filter((item) => notifEditMode || item.selected !== false)
+                    .map((item) => {
+                      const preview = computeAdminNotePreview(
+                        item.total_base_usd,
+                        item.applied_payment_discount,
+                        item.applied_special_discount_usd,
+                        item.previous_total_paid_usd,
+                        item.previous_final_price_usd
+                      );
+                      const appliedNum = Number(
+                        parseFloat(item.applied_amount_usd) || 0
+                      );
+                      const commNum = item.use_commission_discount
+                        ? Number(parseFloat(item.commission_discount_usd) || 0)
+                        : 0;
+                      const remainingAfter = Math.max(
+                        0,
+                        Number(
+                          (preview.newDebt - appliedNum - commNum).toFixed(2)
+                        )
+                      );
+                      const willClose =
+                        appliedNum + commNum > 0 && remainingAfter <= 0.009;
 
-            {(viewNotifModalData.user_note || viewNotifModalData.receipt_image_url) && (
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: '10px',
-                  marginBottom: '14px',
-                  padding: '10px 12px',
-                  backgroundColor: '#FFFBEB',
-                  border: '1px solid #FDE68A',
-                  borderRadius: '8px',
-                  fontSize: '12px',
-                }}
-              >
-                <div>
-                  {viewNotifModalData.user_note && (
-                    <span>
-                      <strong>Nota del vendedor:</strong> "
-                      {viewNotifModalData.user_note}"
-                    </span>
-                  )}
+                      return (
+                        <div
+                          key={item.order_id}
+                          style={{
+                            border: '1px solid #D1D5DB',
+                            borderRadius: '8px',
+                            padding: '12px',
+                            backgroundColor: '#FFFFFF',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '10px',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              flexWrap: 'wrap',
+                              gap: '8px',
+                            }}
+                          >
+                            <label
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '8px',
+                                fontSize: '14px',
+                                fontWeight: '900',
+                                color: '#111827',
+                                cursor: notifEditMode ? 'pointer' : 'default',
+                              }}
+                            >
+                              {notifEditMode && (
+                                <input
+                                  type="checkbox"
+                                  checked={item.selected !== false}
+                                  onChange={(e) =>
+                                    handleUpdateNotifReviewNote(
+                                      item.order_id,
+                                      'selected',
+                                      e.target.checked
+                                    )
+                                  }
+                                />
+                              )}
+                              N.E. #{item.transaction_number}
+                            </label>
+                            <span
+                              style={{
+                                padding: '3px 8px',
+                                borderRadius: '999px',
+                                fontSize: '11px',
+                                fontWeight: '700',
+                                backgroundColor: willClose
+                                  ? '#DCFCE7'
+                                  : '#DBEAFE',
+                                color: willClose ? '#166534' : '#1E40AF',
+                              }}
+                            >
+                              {willClose
+                                ? '✓ Cerrará la Nota'
+                                : 'Quedará Abonada'}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns:
+                                'repeat(auto-fit, minmax(120px, 1fr))',
+                              gap: '8px',
+                              fontSize: '12px',
+                              backgroundColor: '#F9FAFB',
+                              padding: '8px',
+                              borderRadius: '6px',
+                            }}
+                          >
+                            <div>
+                              <span style={{ color: '#6B7280' }}>
+                                Total Base:
+                              </span>{' '}
+                              <strong>${preview.base.toFixed(2)}</strong>
+                            </div>
+                            <div>
+                              <span style={{ color: '#6B7280' }}>
+                                Nuevo Final:
+                              </span>{' '}
+                              <strong>${preview.newFinal.toFixed(2)}</strong>
+                            </div>
+                            <div>
+                              <span style={{ color: '#6B7280' }}>
+                                Ya Abonado:
+                              </span>{' '}
+                              <strong style={{ color: '#2563EB' }}>
+                                ${preview.paid.toFixed(2)}
+                              </strong>
+                            </div>
+                            <div>
+                              <span style={{ color: '#6B7280' }}>
+                                Deuda Previa:
+                              </span>{' '}
+                              <strong style={{ color: '#DC2626' }}>
+                                ${preview.newDebt.toFixed(2)}
+                              </strong>
+                            </div>
+                            <div>
+                              <span style={{ color: '#6B7280' }}>
+                                Faltaría:
+                              </span>{' '}
+                              <strong
+                                style={{
+                                  color: willClose ? '#16A34A' : '#B45309',
+                                }}
+                              >
+                                ${remainingAfter.toFixed(2)}
+                              </strong>
+                            </div>
+                          </div>
+
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns:
+                                'repeat(auto-fit, minmax(160px, 1fr))',
+                              gap: '10px',
+                              alignItems: 'end',
+                            }}
+                          >
+                            <div>
+                              <label
+                                style={{
+                                  display: 'block',
+                                  fontSize: '11px',
+                                  fontWeight: '700',
+                                  marginBottom: '4px',
+                                }}
+                              >
+                                % Descuento (Editable Admin)
+                              </label>
+                              <select
+                                value={item.applied_payment_discount}
+                                onChange={(e) =>
+                                  handleUpdateNotifReviewNote(
+                                    item.order_id,
+                                    'applied_payment_discount',
+                                    e.target.value
+                                  )
+                                }
+                                style={{
+                                  width: '100%',
+                                  padding: '6px 8px',
+                                  fontSize: '12px',
+                                  border: '1px solid #F59E0B',
+                                  borderRadius: '6px',
+                                  backgroundColor: '#FEF3C7',
+                                  color: '#78350F',
+                                  fontWeight: '700',
+                                }}
+                              >
+                                <option value="53.38">
+                                  {globalDiscount53}% Pagará en $
+                                </option>
+                                <option value="23.08">
+                                  {globalDiscount23}% Pagará en Bs BCV
+                                </option>
+                                <option value="10">
+                                  {globalDiscount10}% Descuento Especial
+                                </option>
+                                <option value="0">
+                                  {globalDiscount0}% Sin Descuento
+                                </option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label
+                                style={{
+                                  display: 'block',
+                                  fontSize: '11px',
+                                  fontWeight: '700',
+                                  marginBottom: '4px',
+                                  color: '#7C3AED',
+                                }}
+                              >
+                                Descuento Especial ($) — Solo Admin
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={item.applied_special_discount_usd}
+                                onChange={(e) =>
+                                  handleUpdateNotifReviewNote(
+                                    item.order_id,
+                                    'applied_special_discount_usd',
+                                    e.target.value
+                                  )
+                                }
+                                placeholder="0.00"
+                                style={{
+                                  width: '100%',
+                                  padding: '6px 8px',
+                                  borderRadius: '6px',
+                                  border: '1px solid #DDD6FE',
+                                  backgroundColor: '#F5F3FF',
+                                  fontSize: '12px',
+                                  boxSizing: 'border-box',
+                                }}
+                              />
+                            </div>
+
+                            <div>
+                              <label
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  fontSize: '11px',
+                                  fontWeight: '700',
+                                  marginBottom: '4px',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(item.pay_full_debt)}
+                                  onChange={(e) =>
+                                    handleUpdateNotifReviewNote(
+                                      item.order_id,
+                                      'pay_full_debt',
+                                      e.target.checked
+                                    )
+                                  }
+                                />
+                                Abonar toda la deuda
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={item.applied_amount_usd}
+                                onChange={(e) =>
+                                  handleUpdateNotifReviewNote(
+                                    item.order_id,
+                                    'applied_amount_usd',
+                                    e.target.value
+                                  )
+                                }
+                                placeholder="Monto ($)"
+                                style={{
+                                  width: '100%',
+                                  padding: '6px 8px',
+                                  borderRadius: '6px',
+                                  border: '1px solid #D1D5DB',
+                                  fontSize: '12px',
+                                  boxSizing: 'border-box',
+                                }}
+                              />
+                            </div>
+                          </div>
+                          {item.selected !== false && (
+                            <div
+                              style={{
+                                backgroundColor: '#FEF3C7',
+                                border: '1px solid #FDE68A',
+                                borderRadius: '6px',
+                                padding: '7px 10px',
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '8px',
+                              }}
+                            >
+                              <label
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  fontSize: '11px',
+                                  fontWeight: '700',
+                                  color: '#92400E',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(
+                                    item.use_commission_discount
+                                  )}
+                                  onChange={(e) =>
+                                    handleUpdateNotifReviewNote(
+                                      item.order_id,
+                                      'use_commission_discount',
+                                      e.target.checked
+                                    )
+                                  }
+                                />
+                                Completar / descontar de comisiones del vendedor
+                                (próx. ciclo)
+                              </label>
+                              {item.use_commission_discount && (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      fontSize: '11px',
+                                      fontWeight: '700',
+                                      color: '#92400E',
+                                    }}
+                                  >
+                                    Monto ($):
+                                  </span>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    value={item.commission_discount_usd || ''}
+                                    onChange={(e) =>
+                                      handleUpdateNotifReviewNote(
+                                        item.order_id,
+                                        'commission_discount_usd',
+                                        e.target.value
+                                      )
+                                    }
+                                    style={{
+                                      width: '95px',
+                                      padding: '4px 6px',
+                                      borderRadius: '4px',
+                                      border: '1px solid #F59E0B',
+                                      fontSize: '12px',
+                                      fontWeight: '700',
+                                      backgroundColor: '#FFFFFF',
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
-                {viewNotifModalData.receipt_image_url && (
+
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    marginTop: '20px',
+                    paddingTop: '16px',
+                    borderTop: '1px solid #e5e7eb',
+                    flexWrap: 'wrap',
+                  }}
+                >
                   <button
-                    type="button"
                     onClick={() =>
-                      setImagePreviewModal(viewNotifModalData.receipt_image_url)
+                      handleDeletePaymentNotification(viewNotifModalData.id)
                     }
                     style={{
-                      display: 'inline-flex',
+                      padding: '8px 16px',
+                      backgroundColor: '#fee2e2',
+                      color: '#dc2626',
+                      border: '1px solid #fecaca',
+                      borderRadius: '6px',
+                      fontWeight: '700',
+                      cursor: 'pointer',
+                      fontSize: '12px',
+                      display: 'flex',
                       alignItems: 'center',
                       gap: '6px',
-                      padding: '6px 12px',
-                      backgroundColor: '#eff6ff',
-                      color: '#1d4ed8',
-                      border: '1px solid #bfdbfe',
-                      borderRadius: '6px',
-                      fontSize: '12px',
-                      fontWeight: '600',
-                      cursor: 'pointer',
                     }}
                   >
-                    <ImageIcon size={14} /> Ver Comprobante
+                    <Trash2 size={14} /> Desaprobar / Eliminar
                   </button>
-                )}
-              </div>
-            )}
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
-                gap: '8px',
-                padding: '10px 12px',
-                backgroundColor: '#F8FAFC',
-                border: '1px solid #CBD5E1',
-                borderRadius: '8px',
-                marginBottom: '14px',
-                fontSize: '12px',
-              }}
-            >
-              <div>
-                <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                  SALDO ANTERIOR
-                </div>
-                <strong style={{ fontSize: '15px', color: '#059669' }}>
-                  ${saldoAnterior.toFixed(2)}
-                </strong>
-              </div>
-              <div>
-                <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                  ABONO ACTUAL
-                </div>
-                <strong style={{ fontSize: '15px', color: '#0F172A' }}>
-                  ${abonoActual.toFixed(2)}
-                </strong>
-              </div>
-              <div>
-                <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                  TOTAL DISPONIBLE
-                </div>
-                <strong style={{ fontSize: '15px', color: '#1E40AF' }}>
-                  ${totalDisponible.toFixed(2)}
-                </strong>
-              </div>
-              <div>
-                <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                  ASIGNADO A NOTAS
-                </div>
-                <strong style={{ fontSize: '15px', color: '#2563EB' }}>
-                  ${totalAsignado.toFixed(2)}
-                </strong>
-              </div>
-              <div>
-                <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                  SALDO A GUARDAR
-                </div>
-                <strong
-                  style={{
-                    fontSize: '15px',
-                    color: saldoRestanteCliente > 0 ? '#16A34A' : '#64748B',
-                  }}
-                >
-                  ${saldoRestanteCliente.toFixed(2)}
-                </strong>
-              </div>
-            </div>
-
-            {saldoRestanteCliente > 0.009 && (
-              <div
-                style={{
-                  backgroundColor: '#ECFDF5',
-                  border: '1px solid #6EE7B7',
-                  color: '#065F46',
-                  padding: '8px 12px',
-                  borderRadius: '6px',
-                  fontSize: '12px',
-                  fontWeight: '700',
-                  marginBottom: '12px',
-                }}
-              >
-                ℹ️ Quedará un saldo pendiente/a favor del cliente de{' '}
-                <strong>${saldoRestanteCliente.toFixed(2)}</strong> sin asignar al
-                aprobar este abono.
-              </div>
-            )}
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: '8px',
-                }}
-              >
-                <div style={{ fontSize: '13px', fontWeight: '800', color: '#111827' }}>
-                  {notifEditMode
-                    ? `Todas las notas abiertas del cliente (${notifReviewNotes.length})`
-                    : `Notas incluidas en la solicitud (${
-                        notifReviewNotes.filter((n) => n.selected !== false).length
-                      })`}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setNotifEditMode((prev) => !prev)}
-                  style={{
-                    padding: '5px 10px',
-                    backgroundColor: notifEditMode ? '#111827' : '#EFF6FF',
-                    color: notifEditMode ? '#FFFFFF' : '#1D4ED8',
-                    border: '1px solid #BFDBFE',
-                    borderRadius: '6px',
-                    fontSize: '11px',
-                    fontWeight: '700',
-                    cursor: 'pointer',
-                  }}
-                >
-                  {notifEditMode
-                    ? '✓ Editando Solicitud'
-                    : '✏️ Editar Solicitud (Ver todas las notas)'}
-                </button>
-              </div>
-              {notifReviewNotes
-                .filter((item) => notifEditMode || item.selected !== false)
-                .map((item) => {
-                const preview = computeAdminNotePreview(
-                  item.total_base_usd,
-                  item.applied_payment_discount,
-                  item.applied_special_discount_usd,
-                  item.previous_total_paid_usd,
-                  item.previous_final_price_usd
-                );
-                const appliedNum = Number(parseFloat(item.applied_amount_usd) || 0);
-                const commNum = item.use_commission_discount
-                  ? Number(parseFloat(item.commission_discount_usd) || 0)
-                  : 0;
-                const remainingAfter = Math.max(
-                  0,
-                  Number((preview.newDebt - appliedNum - commNum).toFixed(2))
-                );
-                const willClose = appliedNum + commNum > 0 && remainingAfter <= 0.009;
-
-                return (
-                  <div
-                    key={item.order_id}
-                    style={{
-                      border: '1px solid #D1D5DB',
-                      borderRadius: '8px',
-                      padding: '12px',
-                      backgroundColor: '#FFFFFF',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '10px',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: '8px',
+                  <div style={{ display: 'flex', gap: '10px' }}>
+                    <button
+                      onClick={() => {
+                        setViewNotifModalData(null);
+                        setNotifReviewNotes([]);
+                        setDuplicateWarning(null);
                       }}
-                    >
-                      <label
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          fontSize: '14px',
-                          fontWeight: '900',
-                          color: '#111827',
-                          cursor: notifEditMode ? 'pointer' : 'default',
-                        }}
-                      >
-                        {notifEditMode && (
-                          <input
-                            type="checkbox"
-                            checked={item.selected !== false}
-                            onChange={(e) =>
-                              handleUpdateNotifReviewNote(
-                                item.order_id,
-                                'selected',
-                                e.target.checked
-                              )
-                            }
-                          />
-                        )}
-                        N.E. #{item.transaction_number}
-                      </label>
-                      <span
-                        style={{
-                          padding: '3px 8px',
-                          borderRadius: '999px',
-                          fontSize: '11px',
-                          fontWeight: '700',
-                          backgroundColor: willClose ? '#DCFCE7' : '#DBEAFE',
-                          color: willClose ? '#166534' : '#1E40AF',
-                        }}
-                      >
-                        {willClose ? '✓ Cerrará la Nota' : 'Quedará Abonada'}
-                      </span>
-                    </div>
-
-                    <div
                       style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
-                        gap: '8px',
-                        fontSize: '12px',
-                        backgroundColor: '#F9FAFB',
-                        padding: '8px',
+                        padding: '8px 16px',
+                        backgroundColor: '#f3f4f6',
+                        color: '#374151',
+                        border: '1px solid #d1d5db',
                         borderRadius: '6px',
+                        fontWeight: '600',
+                        cursor: 'pointer',
+                        fontSize: '12px',
                       }}
                     >
-                      <div>
-                        <span style={{ color: '#6B7280' }}>Total Base:</span>{' '}
-                        <strong>${preview.base.toFixed(2)}</strong>
-                      </div>
-                      <div>
-                        <span style={{ color: '#6B7280' }}>Nuevo Final:</span>{' '}
-                        <strong>${preview.newFinal.toFixed(2)}</strong>
-                      </div>
-                      <div>
-                        <span style={{ color: '#6B7280' }}>Ya Abonado:</span>{' '}
-                        <strong style={{ color: '#2563EB' }}>
-                          ${preview.paid.toFixed(2)}
-                        </strong>
-                      </div>
-                      <div>
-                        <span style={{ color: '#6B7280' }}>Deuda Previa:</span>{' '}
-                        <strong style={{ color: '#DC2626' }}>
-                          ${preview.newDebt.toFixed(2)}
-                        </strong>
-                      </div>
-                      <div>
-                        <span style={{ color: '#6B7280' }}>Faltaría:</span>{' '}
-                        <strong
-                          style={{
-                            color: willClose ? '#16A34A' : '#B45309',
-                          }}
-                        >
-                          ${remainingAfter.toFixed(2)}
-                        </strong>
-                      </div>
-                    </div>
-
-                    <div
+                      Cerrar
+                    </button>
+                    <button
+                      onClick={() =>
+                        handleApprovePaymentNotification(viewNotifModalData)
+                      }
+                      disabled={loading}
                       style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
-                        gap: '10px',
-                        alignItems: 'end',
+                        padding: '8px 16px',
+                        backgroundColor: '#059669',
+                        color: '#ffffff',
+                        border: 'none',
+                        borderRadius: '6px',
+                        fontWeight: '700',
+                        cursor: 'pointer',
+                        fontSize: '12px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
                       }}
                     >
-                      <div>
-                        <label
-                          style={{
-                            display: 'block',
-                            fontSize: '11px',
-                            fontWeight: '700',
-                            marginBottom: '4px',
-                          }}
-                        >
-                          % Descuento (Editable Admin)
-                        </label>
-                        <select
-                          value={item.applied_payment_discount}
-                          onChange={(e) =>
-                            handleUpdateNotifReviewNote(
-                              item.order_id,
-                              'applied_payment_discount',
-                              e.target.value
-                            )
-                          }
-                          style={{
-                            width: '100%',
-                            padding: '6px 8px',
-                            fontSize: '12px',
-                            border: '1px solid #F59E0B',
-                            borderRadius: '6px',
-                            backgroundColor: '#FEF3C7',
-                            color: '#78350F',
-                            fontWeight: '700',
-                          }}
-                        >
-                          <option value="53.38">
-                            {globalDiscount53}% Pagará en $
-                          </option>
-                          <option value="23.08">
-                            {globalDiscount23}% Pagará en Bs BCV
-                          </option>
-                          <option value="10">
-                            {globalDiscount10}% Descuento Especial
-                          </option>
-                          <option value="0">
-                            {globalDiscount0}% Sin Descuento
-                          </option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <label
-                          style={{
-                            display: 'block',
-                            fontSize: '11px',
-                            fontWeight: '700',
-                            marginBottom: '4px',
-                            color: '#7C3AED',
-                          }}
-                        >
-                          Descuento Especial ($) — Solo Admin
-                        </label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          value={item.applied_special_discount_usd}
-                          onChange={(e) =>
-                            handleUpdateNotifReviewNote(
-                              item.order_id,
-                              'applied_special_discount_usd',
-                              e.target.value
-                            )
-                          }
-                          placeholder="0.00"
-                          style={{
-                            width: '100%',
-                            padding: '6px 8px',
-                            borderRadius: '6px',
-                            border: '1px solid #DDD6FE',
-                            backgroundColor: '#F5F3FF',
-                            fontSize: '12px',
-                            boxSizing: 'border-box',
-                          }}
-                        />
-                      </div>
-
-                      <div>
-                        <label
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            fontSize: '11px',
-                            fontWeight: '700',
-                            marginBottom: '4px',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={Boolean(item.pay_full_debt)}
-                            onChange={(e) =>
-                              handleUpdateNotifReviewNote(
-                                item.order_id,
-                                'pay_full_debt',
-                                e.target.checked
-                              )
-                            }
-                          />
-                          Abonar toda la deuda
-                        </label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          value={item.applied_amount_usd}
-                          onChange={(e) =>
-                            handleUpdateNotifReviewNote(
-                              item.order_id,
-                              'applied_amount_usd',
-                              e.target.value
-                            )
-                          }
-                          placeholder="Monto ($)"
-                          style={{
-                            width: '100%',
-                            padding: '6px 8px',
-                            borderRadius: '6px',
-                            border: '1px solid #D1D5DB',
-                            fontSize: '12px',
-                            boxSizing: 'border-box',
-                          }}
-                        />
-                      </div>
-                    </div>
-                    {item.selected !== false && (
-                      <div
-                        style={{
-                          backgroundColor: '#FEF3C7',
-                          border: '1px solid #FDE68A',
-                          borderRadius: '6px',
-                          padding: '7px 10px',
-                          display: 'flex',
-                          flexWrap: 'wrap',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '8px',
-                        }}
-                      >
-                        <label
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            fontSize: '11px',
-                            fontWeight: '700',
-                            color: '#92400E',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={Boolean(item.use_commission_discount)}
-                            onChange={(e) =>
-                              handleUpdateNotifReviewNote(
-                                item.order_id,
-                                'use_commission_discount',
-                                e.target.checked
-                              )
-                            }
-                          />
-                          Completar / descontar de comisiones del vendedor (próx. ciclo)
-                        </label>
-                        {item.use_commission_discount && (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <span style={{ fontSize: '11px', fontWeight: '700', color: '#92400E' }}>
-                              Monto ($):
-                            </span>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              value={item.commission_discount_usd || ''}
-                              onChange={(e) =>
-                                handleUpdateNotifReviewNote(
-                                  item.order_id,
-                                  'commission_discount_usd',
-                                  e.target.value
-                                )
-                              }
-                              style={{
-                                width: '95px',
-                                padding: '4px 6px',
-                                borderRadius: '4px',
-                                border: '1px solid #F59E0B',
-                                fontSize: '12px',
-                                fontWeight: '700',
-                                backgroundColor: '#FFFFFF',
-                              }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      <CheckCircle size={14} />
+                      {loading ? 'Procesando...' : 'Procesar y Aprobar Abono'}
+                    </button>
                   </div>
-                );
-              })}
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                gap: '10px',
-                marginTop: '20px',
-                paddingTop: '16px',
-                borderTop: '1px solid #e5e7eb',
-                flexWrap: 'wrap',
-              }}
-            >
-              <button
-                onClick={() =>
-                  handleDeletePaymentNotification(viewNotifModalData.id)
-                }
-                style={{
-                  padding: '8px 16px',
-                  backgroundColor: '#fee2e2',
-                  color: '#dc2626',
-                  border: '1px solid #fecaca',
-                  borderRadius: '6px',
-                  fontWeight: '700',
-                  cursor: 'pointer',
-                  fontSize: '12px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                }}
-              >
-                <Trash2 size={14} /> Desaprobar / Eliminar
-              </button>
-              <div style={{ display: 'flex', gap: '10px' }}>
-                <button
-                  onClick={() => {
-                    setViewNotifModalData(null);
-                    setNotifReviewNotes([]);
-                    setDuplicateWarning(null);
-                  }}
-                  style={{
-                    padding: '8px 16px',
-                    backgroundColor: '#f3f4f6',
-                    color: '#374151',
-                    border: '1px solid #d1d5db',
-                    borderRadius: '6px',
-                    fontWeight: '600',
-                    cursor: 'pointer',
-                    fontSize: '12px',
-                  }}
-                >
-                  Cerrar
-                </button>
-                <button
-                  onClick={() =>
-                    handleApprovePaymentNotification(viewNotifModalData)
-                  }
-                  disabled={loading}
-                  style={{
-                    padding: '8px 16px',
-                    backgroundColor: '#059669',
-                    color: '#ffffff',
-                    border: 'none',
-                    borderRadius: '6px',
-                    fontWeight: '700',
-                    cursor: 'pointer',
-                    fontSize: '12px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                  }}
-                >
-                  <CheckCircle size={14} />
-                  {loading ? 'Procesando...' : 'Procesar y Aprobar Abono'}
-                </button>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
-        );
-      })()}
+          );
+        })()}
       {/* MODAL EDITAR MONTO ABONADO */}
       {editAbonoModalData && (
         <div
@@ -16229,408 +17812,102 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         </div>
       )}
       {/* MODAL DE ABONO MANUAL (ACCESO DIRECTO POR CLIENTE Y NOTA) */}
-      {abonoModalNote && (() => {
-        const {
-          saldoAnterior,
-          abonoActual,
-          totalDisponible,
-          totalAsignado,
-          saldoRestanteCliente,
-        } = getManualAbonoSummary();
+      {abonoModalNote &&
+        (() => {
+          const {
+            saldoAnterior,
+            abonoActual,
+            totalDisponible,
+            totalAsignado,
+            saldoRestanteCliente,
+          } = getManualAbonoSummary();
 
-        return (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            backgroundColor: 'rgba(0,0,0,0.5)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 1600,
-            padding: '16px',
-          }}
-        >
-          <div
-            style={{
-              backgroundColor: '#ffffff',
-              borderRadius: '12px',
-              width: '100%',
-              maxWidth: '760px',
-              maxHeight: '90vh',
-              overflowY: 'auto',
-              padding: '24px',
-            }}
-          >
+          return (
             <div
               style={{
+                position: 'fixed',
+                inset: 0,
+                backgroundColor: 'rgba(0,0,0,0.5)',
                 display: 'flex',
-                justifyContent: 'space-between',
                 alignItems: 'center',
-                marginBottom: '12px',
-                borderBottom: '1px solid #E5E7EB',
-                paddingBottom: '10px',
+                justifyContent: 'center',
+                zIndex: 1600,
+                padding: '16px',
               }}
             >
-              <div>
-                <h2 style={{ fontSize: '18px', fontWeight: '900', margin: 0 }}>
-                  Registrar Abono — {abonoModalNote.client?.name || 'Cliente'}
-                </h2>
-                <span style={{ fontSize: '12px', color: '#6B7280' }}>
-                  Nota seleccionada: <strong>N.E. #{abonoModalNote.transaction_number}</strong> | Saldo a favor anterior: <strong style={{ color: '#059669' }}>${saldoAnterior.toFixed(2)}</strong>
-                </span>
-              </div>
-              <button
-                onClick={() => setAbonoModalNote(null)}
+              <div
                 style={{
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
+                  backgroundColor: '#ffffff',
+                  borderRadius: '12px',
+                  width: '100%',
+                  maxWidth: '760px',
+                  maxHeight: '90vh',
+                  overflowY: 'auto',
+                  padding: '24px',
                 }}
               >
-                <X size={20} />
-              </button>
-            </div>
-
-            <form
-              onSubmit={handleRegisterManualAbono}
-              style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
-            >
-              {(() => {
-                const isBsMethod =
-                  manualAbonoForm.payment_method === 'Pago Móvil' ||
-                  manualAbonoForm.payment_method === 'Transferencia Bs';
-                const hasMethod = Boolean(manualAbonoForm.payment_method);
-
-                return (
-                  <>
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
-                        gap: '10px',
-                      }}
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: '12px',
+                    borderBottom: '1px solid #E5E7EB',
+                    paddingBottom: '10px',
+                  }}
+                >
+                  <div>
+                    <h2
+                      style={{ fontSize: '18px', fontWeight: '900', margin: 0 }}
                     >
-                      <div>
-                        <label
+                      Registrar Abono —{' '}
+                      {abonoModalNote.client?.name || 'Cliente'}
+                    </h2>
+                    <span style={{ fontSize: '12px', color: '#6B7280' }}>
+                      Nota seleccionada:{' '}
+                      <strong>N.E. #{abonoModalNote.transaction_number}</strong>{' '}
+                      | Saldo a favor anterior:{' '}
+                      <strong style={{ color: '#059669' }}>
+                        ${saldoAnterior.toFixed(2)}
+                      </strong>
+                    </span>
+                  </div>
+                  <button
+                    onClick={() => setAbonoModalNote(null)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={handleRegisterManualAbono}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '14px',
+                  }}
+                >
+                  {(() => {
+                    const isBsMethod =
+                      manualAbonoForm.payment_method === 'Pago Móvil' ||
+                      manualAbonoForm.payment_method === 'Transferencia Bs';
+                    const hasMethod = Boolean(manualAbonoForm.payment_method);
+
+                    return (
+                      <>
+                        <div
                           style={{
-                            display: 'block',
-                            fontSize: '12px',
-                            fontWeight: '700',
-                            marginBottom: '4px',
+                            display: 'grid',
+                            gridTemplateColumns:
+                              'repeat(auto-fit, minmax(170px, 1fr))',
+                            gap: '10px',
                           }}
                         >
-                          Fecha del Pago *
-                        </label>
-                        <input
-                          type="date"
-                          required
-                          max={getLocalTodayDate()}
-                          value={manualAbonoForm.payment_date}
-                          onChange={(e) =>
-                            setManualAbonoForm({
-                              ...manualAbonoForm,
-                              payment_date: e.target.value,
-                            })
-                          }
-                          style={{
-                            width: '100%',
-                            padding: '8px',
-                            borderRadius: '6px',
-                            border: '1px solid #d1d5db',
-                            boxSizing: 'border-box',
-                          }}
-                        />
-                      </div>
-
-                      <div>
-                        <label
-                          style={{
-                            display: 'block',
-                            fontSize: '12px',
-                            fontWeight: '700',
-                            marginBottom: '4px',
-                          }}
-                        >
-                          Método de Recepción *
-                        </label>
-                        <select
-                          required
-                          value={manualAbonoForm.payment_method}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            let nextRef = manualAbonoForm.reference_number;
-                            if (val === 'Efectivo $') {
-                              nextRef = '';
-                            } else if (val !== 'Zelle') {
-                              nextRef = String(nextRef || '')
-                                .replace(/\D/g, '')
-                                .slice(0, 4);
-                            }
-                            const nextIsBs =
-                              val === 'Pago Móvil' ||
-                              val === 'Transferencia Bs';
-                            setManualAbonoForm({
-                              ...manualAbonoForm,
-                              payment_method: val,
-                              reference_number: nextRef,
-                              exchange_rate: nextIsBs
-                                ? manualAbonoForm.exchange_rate
-                                : '',
-                              amount_bs: nextIsBs
-                                ? manualAbonoForm.amount_bs
-                                : '',
-                              origin_bank: nextIsBs
-                                ? manualAbonoForm.origin_bank
-                                : '',
-                              destination_bank: nextIsBs
-                                ? manualAbonoForm.destination_bank
-                                : '',
-                              amount_usd: nextIsBs
-                                ? ''
-                                : manualAbonoForm.amount_usd,
-                            });
-                          }}
-                          style={{
-                            width: '100%',
-                            padding: '8px',
-                            borderRadius: '6px',
-                            border: '1px solid #d1d5db',
-                            backgroundColor: '#ffffff',
-                          }}
-                        >
-                          <option value="">-- Seleccionar método --</option>
-                          <option value="Efectivo $">Efectivo ($)</option>
-                          <option value="Binance">Binance</option>
-                          <option value="Zelle">Zelle</option>
-                          <option value="Pago Móvil">Pago Móvil (Bs)</option>
-                          <option value="Transferencia Bs">
-                            Transferencia Bs
-                          </option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div
-                      style={{
-                        backgroundColor: isBsMethod ? '#FEF3C7' : '#EFF6FF',
-                        border: isBsMethod
-                          ? '1px solid #FDE68A'
-                          : '1px solid #BFDBFE',
-                        color: isBsMethod ? '#92400E' : '#1E40AF',
-                        padding: '8px 10px',
-                        borderRadius: '6px',
-                        fontSize: '11px',
-                        fontWeight: '600',
-                      }}
-                    >
-                      {!hasMethod
-                        ? 'Seleccione primero el método de recepción para ingresar el monto del pago.'
-                        : isBsMethod
-                        ? 'Pago en Bolívares: Ingrese la tasa del día y el monto en Bs; el sistema calculará automáticamente el equivalente en dólares ($).'
-                        : 'Importante: Para este método, el monto recibido debe ingresarse directamente en dólares ($).'}
-                    </div>
-
-                    {hasMethod && (
-                      <div
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns:
-                            'repeat(auto-fit, minmax(150px, 1fr))',
-                          gap: '10px',
-                        }}
-                      >
-                        {isBsMethod ? (
-                          <>
-                            <div>
-                              <label
-                                style={{
-                                  display: 'block',
-                                  fontSize: '12px',
-                                  fontWeight: '700',
-                                  marginBottom: '4px',
-                                }}
-                              >
-                                Tasa (Bs / $) *
-                              </label>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0.01"
-                                required
-                                value={manualAbonoForm.exchange_rate}
-                                onChange={(e) => {
-                                  const tasaRaw = e.target.value;
-                                  const tasaNum = parseFloat(tasaRaw);
-                                  const bsNum = parseFloat(
-                                    manualAbonoForm.amount_bs
-                                  );
-                                  const calcUsd =
-                                    tasaNum > 0 && bsNum > 0
-                                      ? (bsNum / tasaNum).toFixed(2)
-                                      : '';
-                                  setManualAbonoForm({
-                                    ...manualAbonoForm,
-                                    exchange_rate: tasaRaw,
-                                    amount_usd: calcUsd,
-                                  });
-                                }}
-                                placeholder="Ej: 50.00"
-                                style={{
-                                  width: '100%',
-                                  padding: '8px',
-                                  borderRadius: '6px',
-                                  border: '1px solid #d1d5db',
-                                  boxSizing: 'border-box',
-                                }}
-                              />
-                            </div>
-                            <div>
-                              <label
-                                style={{
-                                  display: 'block',
-                                  fontSize: '12px',
-                                  fontWeight: '700',
-                                  marginBottom: '4px',
-                                }}
-                              >
-                                Monto en Bs *
-                              </label>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0.01"
-                                required
-                                value={manualAbonoForm.amount_bs}
-                                onChange={(e) => {
-                                  const bsRaw = e.target.value;
-                                  const bsNum = parseFloat(bsRaw);
-                                  const tasaNum = parseFloat(
-                                    manualAbonoForm.exchange_rate
-                                  );
-                                  const calcUsd =
-                                    tasaNum > 0 && bsNum > 0
-                                      ? (bsNum / tasaNum).toFixed(2)
-                                      : '';
-                                  setManualAbonoForm({
-                                    ...manualAbonoForm,
-                                    amount_bs: bsRaw,
-                                    amount_usd: calcUsd,
-                                  });
-                                }}
-                                placeholder="0.00"
-                                style={{
-                                  width: '100%',
-                                  padding: '8px',
-                                  borderRadius: '6px',
-                                  border: '1px solid #d1d5db',
-                                  boxSizing: 'border-box',
-                                }}
-                              />
-                            </div>
-                            <div>
-                              <label
-                                style={{
-                                  display: 'block',
-                                  fontSize: '12px',
-                                  fontWeight: '700',
-                                  marginBottom: '4px',
-                                }}
-                              >
-                                Monto Recibido ($)
-                              </label>
-                              <input
-                                type="number"
-                                step="0.01"
-                                readOnly
-                                value={manualAbonoForm.amount_usd}
-                                placeholder="0.00"
-                                style={{
-                                  width: '100%',
-                                  padding: '8px',
-                                  borderRadius: '6px',
-                                  border: '1px solid #d1d5db',
-                                  backgroundColor: '#F3F4F6',
-                                  fontWeight: '800',
-                                  boxSizing: 'border-box',
-                                  cursor: 'not-allowed',
-                                }}
-                              />
-                            </div>
-                            <div>
-                              <label
-                                style={{
-                                  display: 'block',
-                                  fontSize: '12px',
-                                  fontWeight: '700',
-                                  marginBottom: '4px',
-                                }}
-                              >
-                                Cuenta Origen (Banco) *
-                              </label>
-                              <select
-                                required
-                                value={manualAbonoForm.origin_bank}
-                                onChange={(e) =>
-                                  setManualAbonoForm({
-                                    ...manualAbonoForm,
-                                    origin_bank: e.target.value,
-                                  })
-                                }
-                                style={{
-                                  width: '100%',
-                                  padding: '8px',
-                                  borderRadius: '6px',
-                                  border: '1px solid #d1d5db',
-                                  backgroundColor: '#ffffff',
-                                }}
-                              >
-                                <option value="">-- Banco origen --</option>
-                                {VENEZUELAN_BANKS.map((b) => (
-                                  <option key={`m-orig-${b}`} value={b}>
-                                    {b}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                            <div>
-                              <label
-                                style={{
-                                  display: 'block',
-                                  fontSize: '12px',
-                                  fontWeight: '700',
-                                  marginBottom: '4px',
-                                }}
-                              >
-                                Cuenta Destino (Banco) *
-                              </label>
-                              <select
-                                required
-                                value={manualAbonoForm.destination_bank}
-                                onChange={(e) =>
-                                  setManualAbonoForm({
-                                    ...manualAbonoForm,
-                                    destination_bank: e.target.value,
-                                  })
-                                }
-                                style={{
-                                  width: '100%',
-                                  padding: '8px',
-                                  borderRadius: '6px',
-                                  border: '1px solid #d1d5db',
-                                  backgroundColor: '#ffffff',
-                                }}
-                              >
-                                <option value="">-- Banco destino --</option>
-                                {VENEZUELAN_BANKS.map((b) => (
-                                  <option key={`m-dest-${b}`} value={b}>
-                                    {b}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          </>
-                        ) : (
                           <div>
                             <label
                               style={{
@@ -16640,21 +17917,19 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                                 marginBottom: '4px',
                               }}
                             >
-                              Monto Recibido ($) *
+                              Fecha del Pago *
                             </label>
                             <input
-                              type="number"
-                              step="0.01"
-                              min="0.01"
+                              type="date"
                               required
-                              value={manualAbonoForm.amount_usd}
+                              max={getLocalTodayDate()}
+                              value={manualAbonoForm.payment_date}
                               onChange={(e) =>
                                 setManualAbonoForm({
                                   ...manualAbonoForm,
-                                  amount_usd: e.target.value,
+                                  payment_date: e.target.value,
                                 })
                               }
-                              placeholder="0.00"
                               style={{
                                 width: '100%',
                                 padding: '8px',
@@ -16664,602 +17939,1012 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                               }}
                             />
                           </div>
-                        )}
 
-                        <div>
-                          <label
-                            style={{
-                              display: 'block',
-                              fontSize: '12px',
-                              fontWeight: '700',
-                              marginBottom: '4px',
-                            }}
-                          >
-                            {manualAbonoForm.payment_method === 'Efectivo $'
-                              ? 'N° Referencia (Opcional)'
-                              : manualAbonoForm.payment_method === 'Zelle'
-                              ? 'Confirmación Zelle (4 car.) *'
-                              : 'N° Referencia (4 dígitos) *'}
-                          </label>
-                          <input
-                            type="text"
-                            inputMode={
-                              manualAbonoForm.payment_method === 'Zelle'
-                                ? 'text'
-                                : 'numeric'
-                            }
-                            maxLength={4}
-                            required={
-                              manualAbonoForm.payment_method !== 'Efectivo $'
-                            }
-                            value={manualAbonoForm.reference_number}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              const formatted =
-                                manualAbonoForm.payment_method === 'Zelle'
-                                  ? raw
-                                      .replace(/[^a-zA-Z0-9]/g, '')
-                                      .toUpperCase()
-                                      .slice(0, 4)
-                                  : raw.replace(/\D/g, '').slice(0, 4);
-                              setManualAbonoForm({
-                                ...manualAbonoForm,
-                                reference_number: formatted,
-                              });
-                            }}
-                            placeholder={
-                              manualAbonoForm.payment_method === 'Efectivo $'
-                                ? 'Opcional'
-                                : manualAbonoForm.payment_method === 'Zelle'
-                                ? 'Ej: A1B2'
-                                : 'Ej: 1234'
-                            }
-                            style={{
-                              width: '100%',
-                              padding: '8px',
-                              borderRadius: '6px',
-                              border: '1px solid #d1d5db',
-                              boxSizing: 'border-box',
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
-
-              <div>
-                <label
-                  style={{
-                    display: 'block',
-                    fontSize: '12px',
-                    fontWeight: '700',
-                    marginBottom: '4px',
-                    color: '#dc2626',
-                  }}
-                >
-                  {manualAbonoForm.payment_method === 'Efectivo $'
-                    ? 'Adjuntar Foto de los Billetes *'
-                    : 'Adjuntar Comprobante *'}
-                </label>
-                <input
-                  type="file"
-                  id="manual_abono_file_input"
-                  accept="image/*,.pdf"
-                  onChange={async (e) => {
-                    const selected = e.target.files && e.target.files[0];
-                    if (!selected) {
-                      setManualAbonoFile(null);
-                      return;
-                    }
-                    try {
-                      const buf = await selected.arrayBuffer();
-                      const ext = (selected.name.split('.').pop() || 'jpg').toLowerCase();
-                      const mime =
-                        selected.type ||
-                        (ext === 'pdf'
-                          ? 'application/pdf'
-                          : `image/${ext === 'jpg' ? 'jpeg' : ext}`);
-                      setManualAbonoFile(
-                        new File([buf], selected.name, {
-                          type: mime,
-                          lastModified: selected.lastModified || Date.now(),
-                        })
-                      );
-                    } catch {
-                      alert('No se pudo leer el archivo seleccionado. Intente nuevamente.');
-                    }
-                  }}
-                  style={{ display: 'none' }}
-                />
-                <label
-                  htmlFor="manual_abono_file_input"
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    padding: '9px 14px',
-                    backgroundColor: manualAbonoFile ? '#F0FDF4' : '#F9FAFB',
-                    color: manualAbonoFile ? '#166534' : '#374151',
-                    border: `1px solid ${
-                      manualAbonoFile ? '#86EFAC' : '#D1D5DB'
-                    }`,
-                    borderRadius: '8px',
-                    fontSize: '12px',
-                    fontWeight: '700',
-                    cursor: 'pointer',
-                    width: '100%',
-                    boxSizing: 'border-box',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Upload
-                    size={14}
-                    style={{ color: manualAbonoFile ? '#16A34A' : '#6B7280' }}
-                  />
-                  <span>
-                    {manualAbonoFile
-                      ? manualAbonoFile.name
-                      : 'Seleccionar archivo'}
-                  </span>
-                </label>
-              </div>
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
-                  gap: '8px',
-                  padding: '10px 12px',
-                  backgroundColor: '#F8FAFC',
-                  border: '1px solid #CBD5E1',
-                  borderRadius: '8px',
-                  fontSize: '12px',
-                }}
-              >
-                <div>
-                  <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                    SALDO ANTERIOR
-                  </div>
-                  <strong style={{ fontSize: '15px', color: '#059669' }}>
-                    ${saldoAnterior.toFixed(2)}
-                  </strong>
-                </div>
-                <div>
-                  <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                    ABONO ACTUAL
-                  </div>
-                  <strong style={{ fontSize: '15px', color: '#0F172A' }}>
-                    ${abonoActual.toFixed(2)}
-                  </strong>
-                </div>
-                <div>
-                  <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                    TOTAL DISPONIBLE
-                  </div>
-                  <strong style={{ fontSize: '15px', color: '#1E40AF' }}>
-                    ${totalDisponible.toFixed(2)}
-                  </strong>
-                </div>
-                <div>
-                  <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                    ASIGNADO A NOTAS
-                  </div>
-                  <strong style={{ fontSize: '15px', color: '#2563EB' }}>
-                    ${totalAsignado.toFixed(2)}
-                  </strong>
-                </div>
-                <div>
-                  <div style={{ fontSize: '10px', color: '#64748B', fontWeight: '700' }}>
-                    SALDO A GUARDAR
-                  </div>
-                  <strong
-                    style={{
-                      fontSize: '15px',
-                      color: saldoRestanteCliente > 0 ? '#16A34A' : '#64748B',
-                    }}
-                  >
-                    ${saldoRestanteCliente.toFixed(2)}
-                  </strong>
-                </div>
-              </div>
-
-              {saldoRestanteCliente > 0.009 && (
-                <div
-                  style={{
-                    backgroundColor: '#ECFDF5',
-                    border: '1px solid #6EE7B7',
-                    color: '#065F46',
-                    padding: '8px 12px',
-                    borderRadius: '6px',
-                    fontSize: '12px',
-                    fontWeight: '700',
-                  }}
-                >
-                  ℹ️ Quedará un saldo pendiente/a favor del cliente de{' '}
-                  <strong>${saldoRestanteCliente.toFixed(2)}</strong> sin asignar
-                  al guardar este abono.
-                </div>
-              )}
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div style={{ fontSize: '12px', fontWeight: '800', color: '#111827' }}>
-                  Notas Abiertas del Cliente ({manualAbonoClientNotes.length})
-                </div>
-                {manualAbonoClientNotes.map((nota) => {
-                  const sel = manualAbonoSelections[nota.id] || {
-                    selected: false,
-                    applied_payment_discount: String(nota.payment_discount || '53.38'),
-                    applied_special_discount_usd: String(
-                      Number(nota.special_discount_usd || 0)
-                    ),
-                    pay_full_debt: false,
-                    applied_amount_usd: '',
-                  };
-                  const preview = computeAdminNotePreview(
-                    nota.total_base_usd,
-                    sel.applied_payment_discount,
-                    sel.applied_special_discount_usd,
-                    nota.total_paid_usd,
-                    nota.final_price_usd
-                  );
-                  const appliedNum = Number(parseFloat(sel.applied_amount_usd) || 0);
-                  const commNum = sel.use_commission_discount
-                    ? Number(parseFloat(sel.commission_discount_usd) || 0)
-                    : 0;
-                  const remainingAfter = Math.max(
-                    0,
-                    Number((preview.newDebt - appliedNum - commNum).toFixed(2))
-                  );
-                  const willClose =
-                    sel.selected &&
-                    appliedNum + commNum > 0 &&
-                    remainingAfter <= 0.009;
-
-                  return (
-                    <div
-                      key={nota.id}
-                      style={{
-                        border: sel.selected
-                          ? '2px solid #059669'
-                          : '1px solid #E5E7EB',
-                        borderRadius: '8px',
-                        padding: '10px',
-                        backgroundColor: sel.selected ? '#F0FDF4' : '#FFFFFF',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '8px',
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                        }}
-                      >
-                        <label
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '8px',
-                            fontWeight: '900',
-                            fontSize: '13px',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={Boolean(sel.selected)}
-                            onChange={(e) =>
-                              handleUpdateManualAbonoSelection(
-                                nota,
-                                'selected',
-                                e.target.checked
-                              )
-                            }
-                          />
-                          N.E. #{nota.transaction_number}
-                          {nota.id === abonoModalNote.id && (
-                            <span
+                          <div>
+                            <label
                               style={{
-                                fontSize: '10px',
-                                backgroundColor: '#D1FAE5',
-                                color: '#065F46',
-                                padding: '2px 6px',
-                                borderRadius: '4px',
+                                display: 'block',
+                                fontSize: '12px',
+                                fontWeight: '700',
+                                marginBottom: '4px',
                               }}
                             >
-                              Actual
-                            </span>
-                          )}
-                        </label>
-                        <span style={{ fontSize: '11px', color: '#6B7280' }}>
-                          Total: ${preview.newFinal.toFixed(2)} | Abonado: $
-                          {preview.paid.toFixed(2)} | Deuda:{' '}
-                          <strong style={{ color: '#DC2626' }}>
-                            ${preview.newDebt.toFixed(2)}
-                          </strong>
-                        </span>
-                      </div>
-
-                      <div
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns:
-                            'repeat(auto-fit, minmax(150px, 1fr))',
-                          gap: '8px',
-                          alignItems: 'end',
-                        }}
-                      >
-                        <div>
-                          <label
-                            style={{
-                              display: 'block',
-                              fontSize: '10px',
-                              fontWeight: '700',
-                              marginBottom: '2px',
-                            }}
-                          >
-                            % Descuento
-                          </label>
-                          <select
-                            value={sel.applied_payment_discount}
-                            onChange={(e) =>
-                              handleUpdateManualAbonoSelection(
-                                nota,
-                                'applied_payment_discount',
-                                e.target.value
-                              )
-                            }
-                            style={{
-                              width: '100%',
-                              padding: '5px 6px',
-                              fontSize: '11px',
-                              border: '1px solid #F59E0B',
-                              borderRadius: '6px',
-                              backgroundColor: '#FEF3C7',
-                              fontWeight: '700',
-                            }}
-                          >
-                            <option value="53.38">
-                              {globalDiscount53}% Pagará en $
-                            </option>
-                            <option value="23.08">
-                              {globalDiscount23}% Pagará en Bs BCV
-                            </option>
-                            <option value="10">
-                              {globalDiscount10}% Descuento Especial
-                            </option>
-                            <option value="0">
-                              {globalDiscount0}% Sin Descuento
-                            </option>
-                          </select>
-                        </div>
-
-                        <div>
-                          <label
-                            style={{
-                              display: 'block',
-                              fontSize: '10px',
-                              fontWeight: '700',
-                              marginBottom: '2px',
-                              color: '#7C3AED',
-                            }}
-                          >
-                            Desc. Especial ($)
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            value={sel.applied_special_discount_usd}
-                            onChange={(e) =>
-                              handleUpdateManualAbonoSelection(
-                                nota,
-                                'applied_special_discount_usd',
-                                e.target.value
-                              )
-                            }
-                            style={{
-                              width: '100%',
-                              padding: '5px 6px',
-                              borderRadius: '6px',
-                              border: '1px solid #DDD6FE',
-                              backgroundColor: '#F5F3FF',
-                              fontSize: '11px',
-                              boxSizing: 'border-box',
-                            }}
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              fontSize: '10px',
-                              fontWeight: '700',
-                              marginBottom: '2px',
-                              cursor: 'pointer',
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={Boolean(sel.pay_full_debt)}
-                              onChange={(e) =>
-                                handleUpdateManualAbonoSelection(
-                                  nota,
-                                  'pay_full_debt',
-                                  e.target.checked
-                                )
-                              }
-                            />
-                            Abonar toda la deuda
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            disabled={!sel.selected}
-                            value={sel.applied_amount_usd}
-                            onChange={(e) =>
-                              handleUpdateManualAbonoSelection(
-                                nota,
-                                'applied_amount_usd',
-                                e.target.value
-                              )
-                            }
-                            placeholder="Monto ($)"
-                            style={{
-                              width: '100%',
-                              padding: '5px 6px',
-                              borderRadius: '6px',
-                              border: '1px solid #D1D5DB',
-                              fontSize: '11px',
-                              boxSizing: 'border-box',
-                            }}
-                          />
-                        </div>
-
-                        {sel.selected && (
-                          <div style={{ fontSize: '11px', fontWeight: '700' }}>
-                            Faltaría: ${remainingAfter.toFixed(2)}{' '}
-                            <span
+                              Método de Recepción *
+                            </label>
+                            <select
+                              required
+                              value={manualAbonoForm.payment_method}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                let nextRef = manualAbonoForm.reference_number;
+                                if (val === 'Efectivo $') {
+                                  nextRef = '';
+                                } else if (val !== 'Zelle') {
+                                  nextRef = String(nextRef || '')
+                                    .replace(/\D/g, '')
+                                    .slice(0, 4);
+                                }
+                                const nextIsBs =
+                                  val === 'Pago Móvil' ||
+                                  val === 'Transferencia Bs';
+                                setManualAbonoForm({
+                                  ...manualAbonoForm,
+                                  payment_method: val,
+                                  reference_number: nextRef,
+                                  exchange_rate: nextIsBs
+                                    ? manualAbonoForm.exchange_rate
+                                    : '',
+                                  amount_bs: nextIsBs
+                                    ? manualAbonoForm.amount_bs
+                                    : '',
+                                  origin_bank: nextIsBs
+                                    ? manualAbonoForm.origin_bank
+                                    : '',
+                                  destination_bank: nextIsBs
+                                    ? manualAbonoForm.destination_bank
+                                    : '',
+                                  amount_usd: nextIsBs
+                                    ? ''
+                                    : manualAbonoForm.amount_usd,
+                                });
+                              }}
                               style={{
-                                color: willClose ? '#16A34A' : '#2563EB',
+                                width: '100%',
+                                padding: '8px',
+                                borderRadius: '6px',
+                                border: '1px solid #d1d5db',
+                                backgroundColor: '#ffffff',
                               }}
                             >
-                              ({willClose ? 'Cerrará' : 'Abonada'})
-                            </span>
+                              <option value="">-- Seleccionar método --</option>
+                              <option value="Efectivo $">Efectivo ($)</option>
+                              <option value="Binance">Binance</option>
+                              <option value="Zelle">Zelle</option>
+                              <option value="Pago Móvil">
+                                Pago Móvil (Bs)
+                              </option>
+                              <option value="Transferencia Bs">
+                                Transferencia Bs
+                              </option>
+                            </select>
                           </div>
-                        )}
-                      </div>
-                      {sel.selected && (
+                        </div>
+
                         <div
                           style={{
-                            backgroundColor: '#FEF3C7',
-                            border: '1px solid #FDE68A',
+                            backgroundColor: isBsMethod ? '#FEF3C7' : '#EFF6FF',
+                            border: isBsMethod
+                              ? '1px solid #FDE68A'
+                              : '1px solid #BFDBFE',
+                            color: isBsMethod ? '#92400E' : '#1E40AF',
+                            padding: '8px 10px',
                             borderRadius: '6px',
-                            padding: '6px 8px',
+                            fontSize: '11px',
+                            fontWeight: '600',
+                          }}
+                        >
+                          {!hasMethod
+                            ? 'Seleccione primero el método de recepción para ingresar el monto del pago.'
+                            : isBsMethod
+                            ? 'Pago en Bolívares: Ingrese la tasa del día y el monto en Bs; el sistema calculará automáticamente el equivalente en dólares ($).'
+                            : 'Importante: Para este método, el monto recibido debe ingresarse directamente en dólares ($).'}
+                        </div>
+
+                        {hasMethod && (
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns:
+                                'repeat(auto-fit, minmax(150px, 1fr))',
+                              gap: '10px',
+                            }}
+                          >
+                            {isBsMethod ? (
+                              <>
+                                <div>
+                                  <label
+                                    style={{
+                                      display: 'block',
+                                      fontSize: '12px',
+                                      fontWeight: '700',
+                                      marginBottom: '4px',
+                                    }}
+                                  >
+                                    Tasa (Bs / $) *
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    required
+                                    value={manualAbonoForm.exchange_rate}
+                                    onChange={(e) => {
+                                      const tasaRaw = e.target.value;
+                                      const tasaNum = parseFloat(tasaRaw);
+                                      const bsNum = parseFloat(
+                                        manualAbonoForm.amount_bs
+                                      );
+                                      const calcUsd =
+                                        tasaNum > 0 && bsNum > 0
+                                          ? (bsNum / tasaNum).toFixed(2)
+                                          : '';
+                                      setManualAbonoForm({
+                                        ...manualAbonoForm,
+                                        exchange_rate: tasaRaw,
+                                        amount_usd: calcUsd,
+                                      });
+                                    }}
+                                    placeholder="Ej: 50.00"
+                                    style={{
+                                      width: '100%',
+                                      padding: '8px',
+                                      borderRadius: '6px',
+                                      border: '1px solid #d1d5db',
+                                      boxSizing: 'border-box',
+                                    }}
+                                  />
+                                </div>
+                                <div>
+                                  <label
+                                    style={{
+                                      display: 'block',
+                                      fontSize: '12px',
+                                      fontWeight: '700',
+                                      marginBottom: '4px',
+                                    }}
+                                  >
+                                    Monto en Bs *
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    required
+                                    value={manualAbonoForm.amount_bs}
+                                    onChange={(e) => {
+                                      const bsRaw = e.target.value;
+                                      const bsNum = parseFloat(bsRaw);
+                                      const tasaNum = parseFloat(
+                                        manualAbonoForm.exchange_rate
+                                      );
+                                      const calcUsd =
+                                        tasaNum > 0 && bsNum > 0
+                                          ? (bsNum / tasaNum).toFixed(2)
+                                          : '';
+                                      setManualAbonoForm({
+                                        ...manualAbonoForm,
+                                        amount_bs: bsRaw,
+                                        amount_usd: calcUsd,
+                                      });
+                                    }}
+                                    placeholder="0.00"
+                                    style={{
+                                      width: '100%',
+                                      padding: '8px',
+                                      borderRadius: '6px',
+                                      border: '1px solid #d1d5db',
+                                      boxSizing: 'border-box',
+                                    }}
+                                  />
+                                </div>
+                                <div>
+                                  <label
+                                    style={{
+                                      display: 'block',
+                                      fontSize: '12px',
+                                      fontWeight: '700',
+                                      marginBottom: '4px',
+                                    }}
+                                  >
+                                    Monto Recibido ($)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    readOnly
+                                    value={manualAbonoForm.amount_usd}
+                                    placeholder="0.00"
+                                    style={{
+                                      width: '100%',
+                                      padding: '8px',
+                                      borderRadius: '6px',
+                                      border: '1px solid #d1d5db',
+                                      backgroundColor: '#F3F4F6',
+                                      fontWeight: '800',
+                                      boxSizing: 'border-box',
+                                      cursor: 'not-allowed',
+                                    }}
+                                  />
+                                </div>
+                                <div>
+                                  <label
+                                    style={{
+                                      display: 'block',
+                                      fontSize: '12px',
+                                      fontWeight: '700',
+                                      marginBottom: '4px',
+                                    }}
+                                  >
+                                    Cuenta Origen (Banco) *
+                                  </label>
+                                  <select
+                                    required
+                                    value={manualAbonoForm.origin_bank}
+                                    onChange={(e) =>
+                                      setManualAbonoForm({
+                                        ...manualAbonoForm,
+                                        origin_bank: e.target.value,
+                                      })
+                                    }
+                                    style={{
+                                      width: '100%',
+                                      padding: '8px',
+                                      borderRadius: '6px',
+                                      border: '1px solid #d1d5db',
+                                      backgroundColor: '#ffffff',
+                                    }}
+                                  >
+                                    <option value="">-- Banco origen --</option>
+                                    {VENEZUELAN_BANKS.map((b) => (
+                                      <option key={`m-orig-${b}`} value={b}>
+                                        {b}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                                <div>
+                                  <label
+                                    style={{
+                                      display: 'block',
+                                      fontSize: '12px',
+                                      fontWeight: '700',
+                                      marginBottom: '4px',
+                                    }}
+                                  >
+                                    Cuenta Destino (Banco) *
+                                  </label>
+                                  <select
+                                    required
+                                    value={manualAbonoForm.destination_bank}
+                                    onChange={(e) =>
+                                      setManualAbonoForm({
+                                        ...manualAbonoForm,
+                                        destination_bank: e.target.value,
+                                      })
+                                    }
+                                    style={{
+                                      width: '100%',
+                                      padding: '8px',
+                                      borderRadius: '6px',
+                                      border: '1px solid #d1d5db',
+                                      backgroundColor: '#ffffff',
+                                    }}
+                                  >
+                                    <option value="">
+                                      -- Banco destino --
+                                    </option>
+                                    {VENEZUELAN_BANKS.map((b) => (
+                                      <option key={`m-dest-${b}`} value={b}>
+                                        {b}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </>
+                            ) : (
+                              <div>
+                                <label
+                                  style={{
+                                    display: 'block',
+                                    fontSize: '12px',
+                                    fontWeight: '700',
+                                    marginBottom: '4px',
+                                  }}
+                                >
+                                  Monto Recibido ($) *
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0.01"
+                                  required
+                                  value={manualAbonoForm.amount_usd}
+                                  onChange={(e) =>
+                                    setManualAbonoForm({
+                                      ...manualAbonoForm,
+                                      amount_usd: e.target.value,
+                                    })
+                                  }
+                                  placeholder="0.00"
+                                  style={{
+                                    width: '100%',
+                                    padding: '8px',
+                                    borderRadius: '6px',
+                                    border: '1px solid #d1d5db',
+                                    boxSizing: 'border-box',
+                                  }}
+                                />
+                              </div>
+                            )}
+
+                            <div>
+                              <label
+                                style={{
+                                  display: 'block',
+                                  fontSize: '12px',
+                                  fontWeight: '700',
+                                  marginBottom: '4px',
+                                }}
+                              >
+                                {manualAbonoForm.payment_method === 'Efectivo $'
+                                  ? 'N° Referencia (Opcional)'
+                                  : manualAbonoForm.payment_method === 'Zelle'
+                                  ? 'Confirmación Zelle (4 car.) *'
+                                  : 'N° Referencia (4 dígitos) *'}
+                              </label>
+                              <input
+                                type="text"
+                                inputMode={
+                                  manualAbonoForm.payment_method === 'Zelle'
+                                    ? 'text'
+                                    : 'numeric'
+                                }
+                                maxLength={4}
+                                required={
+                                  manualAbonoForm.payment_method !==
+                                  'Efectivo $'
+                                }
+                                value={manualAbonoForm.reference_number}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  const formatted =
+                                    manualAbonoForm.payment_method === 'Zelle'
+                                      ? raw
+                                          .replace(/[^a-zA-Z0-9]/g, '')
+                                          .toUpperCase()
+                                          .slice(0, 4)
+                                      : raw.replace(/\D/g, '').slice(0, 4);
+                                  setManualAbonoForm({
+                                    ...manualAbonoForm,
+                                    reference_number: formatted,
+                                  });
+                                }}
+                                placeholder={
+                                  manualAbonoForm.payment_method ===
+                                  'Efectivo $'
+                                    ? 'Opcional'
+                                    : manualAbonoForm.payment_method === 'Zelle'
+                                    ? 'Ej: A1B2'
+                                    : 'Ej: 1234'
+                                }
+                                style={{
+                                  width: '100%',
+                                  padding: '8px',
+                                  borderRadius: '6px',
+                                  border: '1px solid #d1d5db',
+                                  boxSizing: 'border-box',
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+
+                  <div>
+                    <label
+                      style={{
+                        display: 'block',
+                        fontSize: '12px',
+                        fontWeight: '700',
+                        marginBottom: '4px',
+                        color: '#dc2626',
+                      }}
+                    >
+                      {manualAbonoForm.payment_method === 'Efectivo $'
+                        ? 'Adjuntar Foto de los Billetes *'
+                        : 'Adjuntar Comprobante *'}
+                    </label>
+                    <input
+                      type="file"
+                      id="manual_abono_file_input"
+                      accept="image/*,.pdf"
+                      onChange={async (e) => {
+                        const selected = e.target.files && e.target.files[0];
+                        if (!selected) {
+                          setManualAbonoFile(null);
+                          return;
+                        }
+                        try {
+                          const buf = await selected.arrayBuffer();
+                          const ext = (
+                            selected.name.split('.').pop() || 'jpg'
+                          ).toLowerCase();
+                          const mime =
+                            selected.type ||
+                            (ext === 'pdf'
+                              ? 'application/pdf'
+                              : `image/${ext === 'jpg' ? 'jpeg' : ext}`);
+                          setManualAbonoFile(
+                            new File([buf], selected.name, {
+                              type: mime,
+                              lastModified: selected.lastModified || Date.now(),
+                            })
+                          );
+                        } catch {
+                          alert(
+                            'No se pudo leer el archivo seleccionado. Intente nuevamente.'
+                          );
+                        }
+                      }}
+                      style={{ display: 'none' }}
+                    />
+                    <label
+                      htmlFor="manual_abono_file_input"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        padding: '9px 14px',
+                        backgroundColor: manualAbonoFile
+                          ? '#F0FDF4'
+                          : '#F9FAFB',
+                        color: manualAbonoFile ? '#166534' : '#374151',
+                        border: `1px solid ${
+                          manualAbonoFile ? '#86EFAC' : '#D1D5DB'
+                        }`,
+                        borderRadius: '8px',
+                        fontSize: '12px',
+                        fontWeight: '700',
+                        cursor: 'pointer',
+                        width: '100%',
+                        boxSizing: 'border-box',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Upload
+                        size={14}
+                        style={{
+                          color: manualAbonoFile ? '#16A34A' : '#6B7280',
+                        }}
+                      />
+                      <span>
+                        {manualAbonoFile
+                          ? manualAbonoFile.name
+                          : 'Seleccionar archivo'}
+                      </span>
+                    </label>
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns:
+                        'repeat(auto-fit, minmax(120px, 1fr))',
+                      gap: '8px',
+                      padding: '10px 12px',
+                      backgroundColor: '#F8FAFC',
+                      border: '1px solid #CBD5E1',
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                    }}
+                  >
+                    <div>
+                      <div
+                        style={{
+                          fontSize: '10px',
+                          color: '#64748B',
+                          fontWeight: '700',
+                        }}
+                      >
+                        SALDO ANTERIOR
+                      </div>
+                      <strong style={{ fontSize: '15px', color: '#059669' }}>
+                        ${saldoAnterior.toFixed(2)}
+                      </strong>
+                    </div>
+                    <div>
+                      <div
+                        style={{
+                          fontSize: '10px',
+                          color: '#64748B',
+                          fontWeight: '700',
+                        }}
+                      >
+                        ABONO ACTUAL
+                      </div>
+                      <strong style={{ fontSize: '15px', color: '#0F172A' }}>
+                        ${abonoActual.toFixed(2)}
+                      </strong>
+                    </div>
+                    <div>
+                      <div
+                        style={{
+                          fontSize: '10px',
+                          color: '#64748B',
+                          fontWeight: '700',
+                        }}
+                      >
+                        TOTAL DISPONIBLE
+                      </div>
+                      <strong style={{ fontSize: '15px', color: '#1E40AF' }}>
+                        ${totalDisponible.toFixed(2)}
+                      </strong>
+                    </div>
+                    <div>
+                      <div
+                        style={{
+                          fontSize: '10px',
+                          color: '#64748B',
+                          fontWeight: '700',
+                        }}
+                      >
+                        ASIGNADO A NOTAS
+                      </div>
+                      <strong style={{ fontSize: '15px', color: '#2563EB' }}>
+                        ${totalAsignado.toFixed(2)}
+                      </strong>
+                    </div>
+                    <div>
+                      <div
+                        style={{
+                          fontSize: '10px',
+                          color: '#64748B',
+                          fontWeight: '700',
+                        }}
+                      >
+                        SALDO A GUARDAR
+                      </div>
+                      <strong
+                        style={{
+                          fontSize: '15px',
+                          color:
+                            saldoRestanteCliente > 0 ? '#16A34A' : '#64748B',
+                        }}
+                      >
+                        ${saldoRestanteCliente.toFixed(2)}
+                      </strong>
+                    </div>
+                  </div>
+
+                  {saldoRestanteCliente > 0.009 && (
+                    <div
+                      style={{
+                        backgroundColor: '#ECFDF5',
+                        border: '1px solid #6EE7B7',
+                        color: '#065F46',
+                        padding: '8px 12px',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        fontWeight: '700',
+                      }}
+                    >
+                      ℹ️ Quedará un saldo pendiente/a favor del cliente de{' '}
+                      <strong>${saldoRestanteCliente.toFixed(2)}</strong> sin
+                      asignar al guardar este abono.
+                    </div>
+                  )}
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: '12px',
+                        fontWeight: '800',
+                        color: '#111827',
+                      }}
+                    >
+                      Notas Abiertas del Cliente (
+                      {manualAbonoClientNotes.length})
+                    </div>
+                    {manualAbonoClientNotes.map((nota) => {
+                      const sel = manualAbonoSelections[nota.id] || {
+                        selected: false,
+                        applied_payment_discount: String(
+                          nota.payment_discount || '53.38'
+                        ),
+                        applied_special_discount_usd: String(
+                          Number(nota.special_discount_usd || 0)
+                        ),
+                        pay_full_debt: false,
+                        applied_amount_usd: '',
+                      };
+                      const preview = computeAdminNotePreview(
+                        nota.total_base_usd,
+                        sel.applied_payment_discount,
+                        sel.applied_special_discount_usd,
+                        nota.total_paid_usd,
+                        nota.final_price_usd
+                      );
+                      const appliedNum = Number(
+                        parseFloat(sel.applied_amount_usd) || 0
+                      );
+                      const commNum = sel.use_commission_discount
+                        ? Number(parseFloat(sel.commission_discount_usd) || 0)
+                        : 0;
+                      const remainingAfter = Math.max(
+                        0,
+                        Number(
+                          (preview.newDebt - appliedNum - commNum).toFixed(2)
+                        )
+                      );
+                      const willClose =
+                        sel.selected &&
+                        appliedNum + commNum > 0 &&
+                        remainingAfter <= 0.009;
+
+                      return (
+                        <div
+                          key={nota.id}
+                          style={{
+                            border: sel.selected
+                              ? '2px solid #059669'
+                              : '1px solid #E5E7EB',
+                            borderRadius: '8px',
+                            padding: '10px',
+                            backgroundColor: sel.selected
+                              ? '#F0FDF4'
+                              : '#FFFFFF',
                             display: 'flex',
-                            flexWrap: 'wrap',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
+                            flexDirection: 'column',
                             gap: '8px',
                           }}
                         >
-                          <label
+                          <div
                             style={{
                               display: 'flex',
+                              justifyContent: 'space-between',
                               alignItems: 'center',
-                              gap: '6px',
-                              fontSize: '11px',
-                              fontWeight: '700',
-                              color: '#92400E',
-                              cursor: 'pointer',
                             }}
                           >
-                            <input
-                              type="checkbox"
-                              checked={Boolean(sel.use_commission_discount)}
-                              onChange={(e) =>
-                                handleUpdateManualAbonoSelection(
-                                  nota,
-                                  'use_commission_discount',
-                                  e.target.checked
-                                )
-                              }
-                            />
-                            Completar / descontar de comisiones del vendedor (próx. ciclo)
-                          </label>
-                          {sel.use_commission_discount && (
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              <span style={{ fontSize: '11px', fontWeight: '700', color: '#92400E' }}>
-                                Monto ($):
-                              </span>
+                            <label
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '8px',
+                                fontWeight: '900',
+                                fontSize: '13px',
+                                cursor: 'pointer',
+                              }}
+                            >
                               <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                value={sel.commission_discount_usd || ''}
+                                type="checkbox"
+                                checked={Boolean(sel.selected)}
                                 onChange={(e) =>
                                   handleUpdateManualAbonoSelection(
                                     nota,
-                                    'commission_discount_usd',
+                                    'selected',
+                                    e.target.checked
+                                  )
+                                }
+                              />
+                              N.E. #{nota.transaction_number}
+                              {nota.id === abonoModalNote.id && (
+                                <span
+                                  style={{
+                                    fontSize: '10px',
+                                    backgroundColor: '#D1FAE5',
+                                    color: '#065F46',
+                                    padding: '2px 6px',
+                                    borderRadius: '4px',
+                                  }}
+                                >
+                                  Actual
+                                </span>
+                              )}
+                            </label>
+                            <span
+                              style={{ fontSize: '11px', color: '#6B7280' }}
+                            >
+                              Total: ${preview.newFinal.toFixed(2)} | Abonado: $
+                              {preview.paid.toFixed(2)} | Deuda:{' '}
+                              <strong style={{ color: '#DC2626' }}>
+                                ${preview.newDebt.toFixed(2)}
+                              </strong>
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns:
+                                'repeat(auto-fit, minmax(150px, 1fr))',
+                              gap: '8px',
+                              alignItems: 'end',
+                            }}
+                          >
+                            <div>
+                              <label
+                                style={{
+                                  display: 'block',
+                                  fontSize: '10px',
+                                  fontWeight: '700',
+                                  marginBottom: '2px',
+                                }}
+                              >
+                                % Descuento
+                              </label>
+                              <select
+                                value={sel.applied_payment_discount}
+                                onChange={(e) =>
+                                  handleUpdateManualAbonoSelection(
+                                    nota,
+                                    'applied_payment_discount',
                                     e.target.value
                                   )
                                 }
                                 style={{
-                                  width: '90px',
-                                  padding: '4px 6px',
-                                  borderRadius: '4px',
-                                  border: '1px solid #F59E0B',
+                                  width: '100%',
+                                  padding: '5px 6px',
                                   fontSize: '11px',
+                                  border: '1px solid #F59E0B',
+                                  borderRadius: '6px',
+                                  backgroundColor: '#FEF3C7',
                                   fontWeight: '700',
-                                  backgroundColor: '#FFFFFF',
+                                }}
+                              >
+                                <option value="53.38">
+                                  {globalDiscount53}% Pagará en $
+                                </option>
+                                <option value="23.08">
+                                  {globalDiscount23}% Pagará en Bs BCV
+                                </option>
+                                <option value="10">
+                                  {globalDiscount10}% Descuento Especial
+                                </option>
+                                <option value="0">
+                                  {globalDiscount0}% Sin Descuento
+                                </option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label
+                                style={{
+                                  display: 'block',
+                                  fontSize: '10px',
+                                  fontWeight: '700',
+                                  marginBottom: '2px',
+                                  color: '#7C3AED',
+                                }}
+                              >
+                                Desc. Especial ($)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={sel.applied_special_discount_usd}
+                                onChange={(e) =>
+                                  handleUpdateManualAbonoSelection(
+                                    nota,
+                                    'applied_special_discount_usd',
+                                    e.target.value
+                                  )
+                                }
+                                style={{
+                                  width: '100%',
+                                  padding: '5px 6px',
+                                  borderRadius: '6px',
+                                  border: '1px solid #DDD6FE',
+                                  backgroundColor: '#F5F3FF',
+                                  fontSize: '11px',
+                                  boxSizing: 'border-box',
                                 }}
                               />
                             </div>
+
+                            <div>
+                              <label
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  fontSize: '10px',
+                                  fontWeight: '700',
+                                  marginBottom: '2px',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(sel.pay_full_debt)}
+                                  onChange={(e) =>
+                                    handleUpdateManualAbonoSelection(
+                                      nota,
+                                      'pay_full_debt',
+                                      e.target.checked
+                                    )
+                                  }
+                                />
+                                Abonar toda la deuda
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                disabled={!sel.selected}
+                                value={sel.applied_amount_usd}
+                                onChange={(e) =>
+                                  handleUpdateManualAbonoSelection(
+                                    nota,
+                                    'applied_amount_usd',
+                                    e.target.value
+                                  )
+                                }
+                                placeholder="Monto ($)"
+                                style={{
+                                  width: '100%',
+                                  padding: '5px 6px',
+                                  borderRadius: '6px',
+                                  border: '1px solid #D1D5DB',
+                                  fontSize: '11px',
+                                  boxSizing: 'border-box',
+                                }}
+                              />
+                            </div>
+
+                            {sel.selected && (
+                              <div
+                                style={{ fontSize: '11px', fontWeight: '700' }}
+                              >
+                                Faltaría: ${remainingAfter.toFixed(2)}{' '}
+                                <span
+                                  style={{
+                                    color: willClose ? '#16A34A' : '#2563EB',
+                                  }}
+                                >
+                                  ({willClose ? 'Cerrará' : 'Abonada'})
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                          {sel.selected && (
+                            <div
+                              style={{
+                                backgroundColor: '#FEF3C7',
+                                border: '1px solid #FDE68A',
+                                borderRadius: '6px',
+                                padding: '6px 8px',
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '8px',
+                              }}
+                            >
+                              <label
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  fontSize: '11px',
+                                  fontWeight: '700',
+                                  color: '#92400E',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(sel.use_commission_discount)}
+                                  onChange={(e) =>
+                                    handleUpdateManualAbonoSelection(
+                                      nota,
+                                      'use_commission_discount',
+                                      e.target.checked
+                                    )
+                                  }
+                                />
+                                Completar / descontar de comisiones del vendedor
+                                (próx. ciclo)
+                              </label>
+                              {sel.use_commission_discount && (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      fontSize: '11px',
+                                      fontWeight: '700',
+                                      color: '#92400E',
+                                    }}
+                                  >
+                                    Monto ($):
+                                  </span>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    value={sel.commission_discount_usd || ''}
+                                    onChange={(e) =>
+                                      handleUpdateManualAbonoSelection(
+                                        nota,
+                                        'commission_discount_usd',
+                                        e.target.value
+                                      )
+                                    }
+                                    style={{
+                                      width: '90px',
+                                      padding: '4px 6px',
+                                      borderRadius: '4px',
+                                      border: '1px solid #F59E0B',
+                                      fontSize: '11px',
+                                      fontWeight: '700',
+                                      backgroundColor: '#FFFFFF',
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            </div>
                           )}
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                      );
+                    })}
+                  </div>
 
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'flex-end',
-                  gap: '10px',
-                  marginTop: '10px',
-                }}
-              >
-                <button
-                  type="button"
-                  disabled={loading || isSubmittingAbono}
-                  onClick={() => setAbonoModalNote(null)}
-                  style={{
-                    padding: '8px 16px',
-                    borderRadius: '6px',
-                    border: '1px solid #d1d5db',
-                    background: '#fff',
-                    cursor:
-                      loading || isSubmittingAbono ? 'not-allowed' : 'pointer',
-                  }}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={loading || isSubmittingAbono}
-                  style={{
-                    padding: '8px 16px',
-                    borderRadius: '6px',
-                    border: 'none',
-                    background:
-                      loading || isSubmittingAbono ? '#9ca3af' : '#059669',
-                    color: '#fff',
-                    fontWeight: 'bold',
-                    cursor:
-                      loading || isSubmittingAbono ? 'not-allowed' : 'pointer',
-                    opacity: loading || isSubmittingAbono ? 0.7 : 1,
-                  }}
-                >
-                  {loading || isSubmittingAbono
-                    ? 'Guardando...'
-                    : 'Guardar Abono'}
-                </button>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'flex-end',
+                      gap: '10px',
+                      marginTop: '10px',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      disabled={loading || isSubmittingAbono}
+                      onClick={() => setAbonoModalNote(null)}
+                      style={{
+                        padding: '8px 16px',
+                        borderRadius: '6px',
+                        border: '1px solid #d1d5db',
+                        background: '#fff',
+                        cursor:
+                          loading || isSubmittingAbono
+                            ? 'not-allowed'
+                            : 'pointer',
+                      }}
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={loading || isSubmittingAbono}
+                      style={{
+                        padding: '8px 16px',
+                        borderRadius: '6px',
+                        border: 'none',
+                        background:
+                          loading || isSubmittingAbono ? '#9ca3af' : '#059669',
+                        color: '#fff',
+                        fontWeight: 'bold',
+                        cursor:
+                          loading || isSubmittingAbono
+                            ? 'not-allowed'
+                            : 'pointer',
+                        opacity: loading || isSubmittingAbono ? 0.7 : 1,
+                      }}
+                    >
+                      {loading || isSubmittingAbono
+                        ? 'Guardando...'
+                        : 'Guardar Abono'}
+                    </button>
+                  </div>
+                </form>
               </div>
-            </form>
-          </div>
-        </div>
-        );
-      })()}
+            </div>
+          );
+        })()}
 
       {/* MODAL ALERTA MONTO > $1,000 EN ABONO MANUAL */}
       {manualAbonoHighAmountModal && (
@@ -17284,18 +18969,37 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
               padding: '20px',
             }}
           >
-            <h3 style={{ margin: '0 0 10px 0', color: '#B45309', fontSize: '16px' }}>
+            <h3
+              style={{
+                margin: '0 0 10px 0',
+                color: '#B45309',
+                fontSize: '16px',
+              }}
+            >
               ⚠️ Verifique el Monto en Dólares ($)
             </h3>
-            <p style={{ fontSize: '13px', color: '#374151', margin: '0 0 14px 0' }}>
+            <p
+              style={{
+                fontSize: '13px',
+                color: '#374151',
+                margin: '0 0 14px 0',
+              }}
+            >
               Ingresó{' '}
               <strong>
-                ${Number(parseFloat(manualAbonoForm.amount_usd) || 0).toFixed(2)}
+                $
+                {Number(parseFloat(manualAbonoForm.amount_usd) || 0).toFixed(2)}
               </strong>
               . Los montos deben expresarse en <strong>dólares ($)</strong> y no
               en bolívares (Bs). ¿Es correcta la cantidad de dólares?
             </p>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'flex-end',
+                gap: '10px',
+              }}
+            >
               <button
                 type="button"
                 onClick={() => setManualAbonoHighAmountModal(false)}
@@ -17374,7 +19078,11 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
               </h3>
               <button
                 onClick={() => setHistoryDetailModal(null)}
-                style={{ background: 'none', border: 'none', cursor: 'pointer' }}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  cursor: 'pointer',
+                }}
               >
                 <X size={20} />
               </button>
@@ -17417,7 +19125,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                 <>
                   <div>
                     <strong>Tasa (Bs/$):</strong>{' '}
-                    {Number(historyDetailModal.exchange_rate || 0).toFixed(2)} Bs/$
+                    {Number(historyDetailModal.exchange_rate || 0).toFixed(2)}{' '}
+                    Bs/$
                   </div>
                   <div>
                     <strong>Monto en Bs:</strong>{' '}
@@ -17451,11 +19160,19 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
               </div>
             </div>
             {historyDetailModal.user_note && (
-              <p style={{ fontSize: '12px', fontStyle: 'italic', color: '#4B5563' }}>
+              <p
+                style={{
+                  fontSize: '12px',
+                  fontStyle: 'italic',
+                  color: '#4B5563',
+                }}
+              >
                 Observación: "{historyDetailModal.user_note}"
               </p>
             )}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div
+              style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+            >
               <strong style={{ fontSize: '13px' }}>Notas Afectadas:</strong>
               {Array.isArray(historyDetailModal.notes_breakdown) &&
               historyDetailModal.notes_breakdown.length > 0 ? (
@@ -17517,7 +19234,13 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
               padding: '22px',
             }}
           >
-            <h3 style={{ margin: '0 0 10px 0', fontSize: '16px', color: '#B91C1C' }}>
+            <h3
+              style={{
+                margin: '0 0 10px 0',
+                fontSize: '16px',
+                color: '#B91C1C',
+              }}
+            >
               ⚠️ Notas Existentes Detectadas
             </h3>
             <p style={{ fontSize: '13px', color: '#374151', lineHeight: 1.5 }}>
@@ -17771,6 +19494,103 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         </div>
       )}
       {/* MODAL PREVISUALIZACIÓN DE IMAGEN */}
+      {zeroItemsConfirmNote && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(0,0,0,0.6)',
+            zIndex: 99998,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+        >
+          <div
+            style={{
+              backgroundColor: '#ffffff',
+              borderRadius: '14px',
+              padding: '22px',
+              maxWidth: '460px',
+              width: '100%',
+              boxShadow: '0 20px 40px rgba(0,0,0,0.3)',
+              border: '2px solid #DC2626',
+              display: 'grid',
+              gap: '14px',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                color: '#991B1B',
+              }}
+            >
+              <AlertTriangle size={24} />
+              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '900' }}>
+                Nota sin artículos (N.E. #
+                {zeroItemsConfirmNote.transaction_number})
+              </h3>
+            </div>
+            <p
+              style={{
+                margin: 0,
+                fontSize: '14px',
+                color: '#374151',
+                lineHeight: '1.5',
+              }}
+            >
+              No puede guardar una nota con 0 artículos. ¿Desea eliminar esta
+              nota y la solicitud de embalaje?
+            </p>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: '10px',
+                justifyContent: 'flex-end',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setZeroItemsConfirmNote(null)}
+                style={{
+                  padding: '10px 16px',
+                  borderRadius: '8px',
+                  border: '1px solid #d1d5db',
+                  backgroundColor: '#f9fafb',
+                  color: '#111827',
+                  fontWeight: '700',
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                }}
+              >
+                Seguir editando
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteZeroItemsNote}
+                disabled={loading}
+                style={{
+                  padding: '10px 16px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  backgroundColor: '#DC2626',
+                  color: '#ffffff',
+                  fontWeight: '800',
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                }}
+              >
+                {loading ? 'Eliminando...' : 'Sí, eliminar nota y solicitud'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {imagePreviewModal && (
         <div
           style={{
@@ -18067,6 +19887,139 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                 Cerrar
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {isPackingRevListOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(0,0,0,0.6)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1500,
+            padding: '16px',
+          }}
+        >
+          <div
+            style={{
+              backgroundColor: '#ffffff',
+              borderRadius: '12px',
+              width: '100%',
+              maxWidth: '620px',
+              maxHeight: '80vh',
+              overflowY: 'auto',
+              padding: '20px',
+              boxShadow: '0 10px 30px rgba(0,0,0,0.25)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                borderBottom: '1px solid #e5e7eb',
+                paddingBottom: '10px',
+                marginBottom: '12px',
+              }}
+            >
+              <h3
+                style={{
+                  margin: 0,
+                  fontSize: '16px',
+                  fontWeight: '900',
+                  color: '#991B1B',
+                }}
+              >
+                Solicitudes de Revisión desde Embalaje (
+                {packingRevisionsList.length})
+              </h3>
+              <button
+                onClick={() => setIsPackingRevListOpen(false)}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  cursor: 'pointer',
+                }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+            {packingRevisionsList.length === 0 ? (
+              <p style={{ color: '#6b7280', fontSize: '13px' }}>
+                No hay revisiones de embalaje pendientes.
+              </p>
+            ) : (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                }}
+              >
+                {packingRevisionsList.map((rev) => (
+                  <div
+                    key={rev.id}
+                    style={{
+                      border: '1px solid #FCA5A5',
+                      backgroundColor: '#FEF2F2',
+                      borderRadius: '8px',
+                      padding: '12px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '10px',
+                    }}
+                  >
+                    <div style={{ flex: '1 1 260px' }}>
+                      <div
+                        style={{
+                          fontWeight: '800',
+                          fontSize: '13px',
+                          color: '#111827',
+                        }}
+                      >
+                        N.E. #{rev.transaction_number || 'S/N'} — [
+                        {rev.original_product_code}]{' '}
+                        {rev.original_product_description}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          color: '#991B1B',
+                          marginTop: '2px',
+                        }}
+                      >
+                        {rev.issue_type === 'sin_existencia'
+                          ? `Sin existencia suficiente: Pedido ${rev.original_qty} und. → Quedan ${rev.available_qty} und.`
+                          : `Sustituir ${rev.original_qty} und. por [${rev.substitute_product_code}] ${rev.substitute_product_description} (${rev.substitute_qty} und.)`}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleOpenRevisionNoteByOrderId(rev.order_id)
+                      }
+                      style={{
+                        padding: '8px 14px',
+                        backgroundColor: '#111827',
+                        color: '#ffffff',
+                        border: 'none',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        fontWeight: '700',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Ver N.E.
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
