@@ -537,7 +537,7 @@ export default function SalesModule() {
     '0172 Bancamiga',
     '0173 Internacional de Desarrollo',
     '0174 Banplus',
-    '0175 Bicentenario',
+    '0175 Digital de los Trabajadores',
     '0177 Banfanb',
     '0178 N58 Banco Digital',
     '0191 BNC Nacional de Crédito',
