@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '../lib/supabase';
+import { useLoader } from '../context/LoaderContext';
 import {
   ShieldCheck,
   CheckCircle,
@@ -295,6 +296,19 @@ function SearchableDropdown({
 export default function AdminModule() {
   const [activeTab, setActiveTab] = useState('crear_ne');
   const [loading, setLoading] = useState(false);
+  const { showLoader, hideLoader } = useLoader() || {
+    showLoader: () => {},
+    hideLoader: () => {},
+  };
+  const cleanupRunningRef = useRef(false);
+
+  useEffect(() => {
+    if (loading) {
+      showLoader('Cargando...');
+    } else {
+      hideLoader();
+    }
+  }, [loading]);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [pendingNotes, setPendingNotes] = useState([]);
@@ -500,9 +514,13 @@ export default function AdminModule() {
   const [notifReviewNotes, setNotifReviewNotes] = useState([]);
   const [notifEditMode, setNotifEditMode] = useState(false);
   const [notifClientCredit, setNotifClientCredit] = useState(0);
+  const [notifRefundEnabled, setNotifRefundEnabled] = useState(false);
+  const [notifRefundAmount, setNotifRefundAmount] = useState('');
   const [manualAbonoClientNotes, setManualAbonoClientNotes] = useState([]);
   const [manualAbonoSelections, setManualAbonoSelections] = useState({});
   const [manualAbonoClientCredit, setManualAbonoClientCredit] = useState(0);
+  const [manualRefundEnabled, setManualRefundEnabled] = useState(false);
+  const [manualRefundAmount, setManualRefundAmount] = useState('');
   const [manualAbonoHighAmountModal, setManualAbonoHighAmountModal] =
     useState(false);
   const [historyDetailModal, setHistoryDetailModal] = useState(null);
@@ -663,16 +681,60 @@ export default function AdminModule() {
       }
     }
   }, [activeTab]);
-  // --- EFECTO: LIMPIEZA AUTOMÁTICA SOLO CUANDO TODOS LOS SUPERIORES JERÁRQUICOS YA COBRARON LA NOTA ---
+  // --- EFECTO: LIMPIEZA AUTOMÁTICA EN CUALQUIER PESTAÑA CUANDO TODOS LOS BENEFICIARIOS YA COBRARON ---
   useEffect(() => {
-    if (
-      activeTab === 'quincena' &&
-      liquidatedNotesList.length > 0 &&
-      sellersList.length > 0
-    ) {
+    if (liquidatedNotesList.length > 0 && sellersList.length > 0) {
       cleanupFullyLiquidatedNotes(liquidatedNotesList);
     }
-  }, [activeTab, liquidatedNotesList, sellersList]);
+  }, [liquidatedNotesList, sellersList]);
+
+  // Cargar notas liquidadas y configuración jerárquica al abrir AdminModule para limpiar automáticamente sin entrar a Quincena
+  useEffect(() => {
+    let cancelled = false;
+    const preloadHierarchyCleanup = async () => {
+      try {
+        const [
+          { data: liqOrd },
+          { data: profs },
+          { data: hConfig },
+          { data: hAssign },
+        ] = await Promise.all([
+          supabase
+            .from('sales_orders')
+            .select(
+              '*, seller:seller_id(id, full_name, pct_bombillos, pct_fluidos, sueldo_fijo_usd, role), client:client_id(name)'
+            )
+            .eq('status', 'liquidada')
+            .order('updated_at', { ascending: false }),
+          supabase
+            .from('profiles')
+            .select('*')
+            .in('role', ['vendedor', 'supervisor', 'gerente', 'administrador']),
+          supabase.from('hierarchy_config').select('*'),
+          supabase.from('hierarchy_assignments').select('*'),
+        ]);
+        if (cancelled) return;
+        if (profs && profs.length > 0 && sellersList.length === 0)
+          setSellersList(profs);
+        if (hConfig && Object.keys(hierarchyConfigsMap).length === 0) {
+          const cfgMap = {};
+          hConfig.forEach((c) => {
+            cfgMap[c.parent_user_id] = c;
+          });
+          setHierarchyConfigsMap(cfgMap);
+        }
+        if (hAssign && hierarchyAssignmentsList.length === 0)
+          setHierarchyAssignmentsList(hAssign);
+        if (liqOrd && liqOrd.length > 0) setLiquidatedNotesList(liqOrd);
+      } catch (e) {
+        console.warn('Aviso precarga limpieza jerárquica:', e);
+      }
+    };
+    preloadHierarchyCleanup();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   // --- A. FETCH GLOBAL SETTINGS (DINÁMICO) ---
   const fetchGlobalSettings = async () => {
     try {
@@ -1815,69 +1877,68 @@ export default function AdminModule() {
           .order('transaction_number', { ascending: false });
         if (ords) setAllOrdersList(ords);
       } else if (activeTab === 'quincena') {
-        const { data: profs, error: profErr } = await supabase
-          .from('profiles')
-          .select('*')
-          .in('role', ['vendedor', 'supervisor', 'gerente', 'administrador']);
+        const [
+          { data: profs, error: profErr },
+          { data: existingInvoices },
+          { data: closedOrd, error: closedErr },
+          { data: liqOrd, error: liqErr },
+          { data: appVales, error: valErr },
+          { data: appPen, error: penAppErr },
+          { data: ords },
+        ] = await Promise.all([
+          supabase
+            .from('profiles')
+            .select('*')
+            .in('role', ['vendedor', 'supervisor', 'gerente', 'administrador']),
+          supabase
+            .from('settlement_invoices')
+            .select('user_id')
+            .eq('month', selectedMonth)
+            .eq('year', selectedYear)
+            .eq('cycle', selectedCycle),
+          supabase
+            .from('sales_orders')
+            .select(
+              '*, seller:seller_id(id, full_name, pct_bombillos, pct_fluidos, sueldo_fijo_usd, role), client:client_id(name)'
+            )
+            .eq('payment_status', 'cerrada')
+            .eq('status', 'aprobada')
+            .order('updated_at', { ascending: false }),
+          supabase
+            .from('sales_orders')
+            .select(
+              '*, seller:seller_id(id, full_name, pct_bombillos, pct_fluidos, sueldo_fijo_usd, role), client:client_id(name)'
+            )
+            .eq('status', 'liquidada')
+            .order('updated_at', { ascending: false }),
+          supabase
+            .from('vales')
+            .select('*, seller:seller_id(id, full_name)')
+            .eq('status', 'aprobada'),
+          supabase
+            .from('penalties')
+            .select(
+              '*, seller:seller_id(id, full_name), linked_order:order_id(id, transaction_number, final_price_usd, balance_due_usd)'
+            )
+            .in('status', ['aprobada', 'approved', 'pendiente']),
+          supabase
+            .from('sales_orders')
+            .select('id, transaction_number, final_price_usd, balance_due_usd'),
+          fetchPaymentHistoryFromDB(),
+        ]);
         if (profErr) throw profErr;
 
-        // CANDADO UNIVERSAL: Obtener facturas existentes para el ciclo seleccionado
-        const { data: existingInvoices, error: invErr } = await supabase
-          .from('settlement_invoices')
-          .select('user_id')
-          .eq('month', selectedMonth)
-          .eq('year', selectedYear)
-          .eq('cycle', selectedCycle);
         const invoicedUserIds = new Set(
           (existingInvoices || []).map((i) => i.user_id)
         );
-
-        // Filtrar perfiles que ya tienen factura
         const eligibleProfiles = (profs || []).filter(
           (p) => !invoicedUserIds.has(p.id)
         );
         setLiquidaciones(eligibleProfiles);
+        if (!closedErr) setClosedOrdersList(closedOrd || []);
+        if (!liqErr) setLiquidatedNotesList(liqOrd || []);
+        if (!valErr) setApprovedValesList(appVales || []);
 
-        // Obtener órdenes cerradas ACTIVAS
-        const { data: closedOrd, error: closedErr } = await supabase
-          .from('sales_orders')
-          .select(
-            '*, seller:seller_id(id, full_name, pct_bombillos, pct_fluidos, sueldo_fijo_usd, role), client:client_id(name)'
-          )
-          .eq('payment_status', 'cerrada')
-          .eq('status', 'aprobada') // Solo las que aún no han sido liquidadas parcialmente
-          .order('updated_at', { ascending: false });
-        if (!closedErr) {
-          setClosedOrdersList(closedOrd || []);
-        }
-
-        // NUEVO: Obtener órdenes en estado 'liquidada' (parcialmente liquidadas)
-        const { data: liqOrd, error: liqErr } = await supabase
-          .from('sales_orders')
-          .select(
-            '*, seller:seller_id(id, full_name, pct_bombillos, pct_fluidos, sueldo_fijo_usd, role), client:client_id(name)'
-          )
-          .eq('status', 'liquidada')
-          .order('updated_at', { ascending: false });
-        if (!liqErr) {
-          setLiquidatedNotesList(liqOrd || []);
-        }
-
-        // VALES INDEPENDIENTES: Obtener todos los vales aprobados sin filtrar por order_id
-        const { data: appVales, error: valErr } = await supabase
-          .from('vales')
-          .select('*, seller:seller_id(id, full_name)')
-          .eq('status', 'aprobada');
-        if (!valErr) {
-          setApprovedValesList(appVales || []);
-        }
-
-        const { data: appPen, error: penAppErr } = await supabase
-          .from('penalties')
-          .select(
-            '*, seller:seller_id(id, full_name), linked_order:order_id(id, transaction_number, final_price_usd, balance_due_usd)'
-          )
-          .in('status', ['aprobada', 'approved', 'pendiente']);
         if (!penAppErr) {
           setApprovedPenaltiesList(appPen || []);
         } else {
@@ -1887,13 +1948,7 @@ export default function AdminModule() {
             .in('status', ['aprobada', 'approved', 'pendiente']);
           setApprovedPenaltiesList(plainPen || []);
         }
-
-        const { data: ords } = await supabase
-          .from('sales_orders')
-          .select('id, transaction_number, final_price_usd, balance_due_usd');
         if (ords) setAllOrdersList(ords);
-
-        await fetchPaymentHistoryFromDB();
       }
     } catch (err) {
       console.error('Error en Supabase:', err);
@@ -2399,90 +2454,170 @@ export default function AdminModule() {
       return ['Sin superiores cargados'];
     }
 
-    // Consultar todos los respaldos de liquidación jerárquica ya pagados para ESTA nota específica
-    const { data: settledBackups, error: bkErr } = await supabase
-      .from('hierarchy_settlement_backups')
-      .select('parent_user_id')
-      .eq('subordinate_order_id', orderId);
+    // Consultar respaldos en hierarchy_settlement_backups Y facturas en settlement_invoices para ESTA nota específica
+    const [{ data: settledBackups, error: bkErr }, { data: allInvoices }] =
+      await Promise.all([
+        supabase
+          .from('hierarchy_settlement_backups')
+          .select('parent_user_id')
+          .eq('subordinate_order_id', orderId),
+        supabase
+          .from('settlement_invoices')
+          .select('user_id, captured_html')
+          .in(
+            'user_id',
+            potentialParents.map((p) => p.id)
+          ),
+      ]);
     if (bkErr) {
       return ['Error consultando respaldos'];
     }
     const settledParentIds = new Set(
       (settledBackups || []).map((b) => String(b.parent_user_id))
     );
+    const txRegex = order.transaction_number
+      ? new RegExp(`#\\s*${String(order.transaction_number).trim()}(?!\\d)`)
+      : null;
 
     for (const parent of potentialParents) {
-      // Un usuario no cobra jerarquía sobre sus propias notas
       if (String(parent.id) === String(sellerId)) continue;
 
-      const config = hierarchyConfigsMap[parent.id];
-      const specificAssign = hierarchyAssignmentsList.find(
-        (a) =>
-          String(a.parent_user_id) === String(parent.id) &&
-          String(a.target_seller_id) === String(sellerId)
-      );
+      const evalRes = evaluateHierarchyCommissionForOrder(order, parent.id);
+      const isBeneficiary = Number(evalRes?.pctUsed || 0) > 0;
+      if (!isBeneficiary) continue;
 
-      let isBeneficiary = false;
-      if (specificAssign && !specificAssign.is_exception) {
-        isBeneficiary = true;
-      }
-      if (config && config.is_global) {
-        const isException = hierarchyAssignmentsList.find(
-          (a) =>
-            String(a.parent_user_id) === String(parent.id) &&
-            String(a.target_seller_id) === String(sellerId) &&
-            a.is_exception
+      const paidInBackups = settledParentIds.has(String(parent.id));
+      const paidInInvoiceHtml =
+        txRegex &&
+        (allInvoices || []).some(
+          (inv) =>
+            String(inv.user_id) === String(parent.id) &&
+            txRegex.test(String(inv.captured_html || ''))
         );
-        if (!isException) isBeneficiary = true;
-      }
 
-      if (isBeneficiary && !settledParentIds.has(String(parent.id))) {
+      if (!paidInBackups && !paidInInvoiceHtml) {
         pendingNames.push(parent.full_name);
       }
     }
 
     return pendingNames;
   };
-  // --- FUNCIÓN DE LIMPIEZA AUTOMÁTICA DE NOTAS "LISTAS" ---
+  // --- FUNCIÓN DE LIMPIEZA AUTOMÁTICA EN LOTE (BATCH: SIN BUCLES N+1) ---
   const cleanupFullyLiquidatedNotes = async (notesToCheck = []) => {
+    if (cleanupRunningRef.current) return;
+    cleanupRunningRef.current = true;
     try {
-      const notesToDelete = [];
+      const onlyLiquidated = (notesToCheck || []).filter(
+        (n) => n.status === 'liquidada'
+      );
+      if (onlyLiquidated.length === 0) return;
+      if (!sellersList || sellersList.length === 0) return;
+      if (
+        Object.keys(hierarchyConfigsMap).length === 0 &&
+        hierarchyAssignmentsList.length === 0
+      )
+        return;
 
-      for (const note of notesToCheck) {
-        const pending = await getPendingHierarchicalBeneficiaries(note.id);
-        if (pending.length === 0) {
-          notesToDelete.push(note);
+      const potentialParents = sellersList.filter((s) =>
+        ['supervisor', 'gerente', 'administrador'].includes(
+          String(s.role || '').toLowerCase()
+        )
+      );
+      if (potentialParents.length === 0) return;
+
+      const allNoteIds = onlyLiquidated.map((n) => n.id);
+      const parentIds = potentialParents.map((p) => p.id);
+
+      const [{ data: allBackups, error: bkErr }, { data: parentInvoices }] =
+        await Promise.all([
+          supabase
+            .from('hierarchy_settlement_backups')
+            .select('parent_user_id, subordinate_order_id')
+            .in('subordinate_order_id', allNoteIds),
+          supabase
+            .from('settlement_invoices')
+            .select('user_id, captured_html')
+            .in('user_id', parentIds),
+        ]);
+      if (bkErr) return;
+
+      const settledMap = new Map();
+      (allBackups || []).forEach((b) => {
+        const k = String(b.subordinate_order_id);
+        if (!settledMap.has(k)) settledMap.set(k, new Set());
+        settledMap.get(k).add(String(b.parent_user_id));
+      });
+
+      const invoicesByParent = new Map();
+      (parentInvoices || []).forEach((inv) => {
+        const k = String(inv.user_id);
+        if (!invoicesByParent.has(k)) invoicesByParent.set(k, []);
+        invoicesByParent.get(k).push(String(inv.captured_html || ''));
+      });
+
+      const idsToDelete = [];
+      const nextPendingMap = {};
+
+      for (const note of onlyLiquidated) {
+        const sellerId = note.seller_id || note.seller?.id;
+        const settledParents = settledMap.get(String(note.id)) || new Set();
+        const txNum = note.transaction_number
+          ? String(note.transaction_number).trim()
+          : '';
+        const txRegex = txNum ? new RegExp(`#\\s*${txNum}(?!\\d)`) : null;
+        const missingNames = [];
+
+        for (const parent of potentialParents) {
+          if (String(parent.id) === String(sellerId)) continue;
+          const evalRes = evaluateHierarchyCommissionForOrder(note, parent.id);
+          if (Number(evalRes?.pctUsed || 0) <= 0) continue;
+
+          const paidInBackups = settledParents.has(String(parent.id));
+          const parentHtmlList = invoicesByParent.get(String(parent.id)) || [];
+          const paidInInvoiceHtml =
+            Boolean(txRegex) &&
+            parentHtmlList.some((html) => txRegex.test(html));
+
+          if (!paidInBackups && !paidInInvoiceHtml) {
+            missingNames.push(parent.full_name);
+          }
+        }
+
+        nextPendingMap[note.id] = missingNames;
+        if (missingNames.length === 0) {
+          idsToDelete.push(note.id);
         }
       }
+      setPendingBeneficiariesMap(nextPendingMap);
 
-      if (notesToDelete.length === 0) return;
+      if (idsToDelete.length === 0) return;
 
-      console.log(
-        `🧹 Limpieza automática: ${notesToDelete.length} nota(s) lista(s) para eliminar.`
-      );
-
-      for (const note of notesToDelete) {
-        await supabase.from('order_items').delete().eq('order_id', note.id);
-        await supabase.from('order_payments').delete().eq('order_id', note.id);
-        await supabase
+      await Promise.all([
+        supabase.from('order_items').delete().in('order_id', idsToDelete),
+        supabase.from('order_payments').delete().in('order_id', idsToDelete),
+        supabase
           .from('seller_payment_notifications')
           .delete()
-          .eq('order_id', note.id);
-        await supabase.from('vales').delete().eq('order_id', note.id);
-        await supabase.from('penalties').delete().eq('order_id', note.id);
-        await supabase
+          .in('order_id', idsToDelete),
+        supabase.from('vales').delete().in('order_id', idsToDelete),
+        supabase.from('penalties').delete().in('order_id', idsToDelete),
+        supabase
           .from('hierarchy_settlement_backups')
           .delete()
-          .eq('subordinate_order_id', note.id);
-        await supabase.from('sales_orders').delete().eq('id', note.id);
-      }
+          .in('subordinate_order_id', idsToDelete),
+      ]);
+      await supabase.from('sales_orders').delete().in('id', idsToDelete);
 
-      showToastSuccess(
-        `${notesToDelete.length} nota(s) liquidada(s) completamente eliminada(s) automáticamente.`
+      setLiquidatedNotesList((prev) =>
+        prev.filter((n) => !idsToDelete.includes(n.id))
       );
-      await fetchTabData(); // Refrescar la lista
+      showToastSuccess(
+        `${idsToDelete.length} nota(s) liquidada(s) completamente eliminada(s) automáticamente.`
+      );
     } catch (err) {
       console.error('Error en limpieza automática:', err);
+    } finally {
+      cleanupRunningRef.current = false;
     }
   };
   // --- B. EL DETONANTE CENTRAL: handlePayAndLiquidate MODIFICADO ---
@@ -3337,6 +3472,12 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     }
   };
 
+  const getHistoryRefundAmount = (item) => {
+    if (!Array.isArray(item?.notes_breakdown)) return 0;
+    const found = item.notes_breakdown.find((b) => b?.is_refund_summary);
+    return found ? Number(found.refund_amount_usd || 0) : 0;
+  };
+
   const getNotifTotalsSummary = (notif, notesList, clientCredit) => {
     const saldoAnterior = Number(
       Number(
@@ -3357,15 +3498,25 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         )
         .toFixed(2)
     );
-    const saldoRestanteCliente = Math.max(
+    const saldoSobrante = Math.max(
       0,
       Number((totalDisponible - totalAsignado).toFixed(2))
+    );
+    const rawRefund = notifRefundEnabled
+      ? Math.max(0, Number(parseFloat(notifRefundAmount) || 0))
+      : 0;
+    const montoDevuelto = Number(Math.min(saldoSobrante, rawRefund).toFixed(2));
+    const saldoRestanteCliente = Math.max(
+      0,
+      Number((saldoSobrante - montoDevuelto).toFixed(2))
     );
     return {
       saldoAnterior,
       abonoActual,
       totalDisponible,
       totalAsignado,
+      saldoSobrante,
+      montoDevuelto,
       saldoRestanteCliente,
     };
   };
@@ -3609,6 +3760,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         saldoAnterior,
         totalDisponible,
         totalAsignado,
+        saldoSobrante,
+        montoDevuelto,
         saldoRestanteCliente,
       } = getNotifTotalsSummary(notif, notifReviewNotes, notifClientCredit);
 
@@ -3620,12 +3773,22 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         return;
       }
 
-      if (saldoRestanteCliente > 0.009) {
-        const confirmCredit = window.confirm(
-          `Quedará un saldo sin asignar de $${saldoRestanteCliente.toFixed(
-            2
-          )} que se guardará como saldo a favor pendiente del cliente. ¿Desea continuar y guardar el abono con este saldo restante?`
-        );
+      if (saldoRestanteCliente > 0.009 || montoDevuelto > 0.009) {
+        const msgConfirm =
+          montoDevuelto > 0.009 && saldoRestanteCliente > 0.009
+            ? `Se registrará una devolución al cliente de $${montoDevuelto.toFixed(
+                2
+              )} y quedará un saldo a favor de $${saldoRestanteCliente.toFixed(
+                2
+              )}. ¿Desea continuar?`
+            : montoDevuelto > 0.009
+            ? `Se registrará una devolución al cliente de $${montoDevuelto.toFixed(
+                2
+              )} (no quedará saldo a favor en el cliente). ¿Desea continuar?`
+            : `Quedará un saldo sin asignar de $${saldoRestanteCliente.toFixed(
+                2
+              )} que se guardará como saldo a favor pendiente del cliente. ¿Desea continuar y guardar el abono con este saldo restante?`;
+        const confirmCredit = window.confirm(msgConfirm);
         if (!confirmCredit) {
           setLoading(false);
           return;
@@ -3723,6 +3886,27 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       const creditDelta = Number(
         (saldoRestanteCliente - saldoAnterior).toFixed(2)
       );
+      const notifHistBreakdown =
+        montoDevuelto > 0.009
+          ? [
+              ...finalBreakdown,
+              {
+                is_refund_summary: true,
+                refund_amount_usd: montoDevuelto,
+                surplus_total_usd: saldoSobrante,
+                stored_credit_usd: saldoRestanteCliente,
+              },
+            ]
+          : finalBreakdown;
+      const notifUserNoteWithRefund =
+        montoDevuelto > 0.009
+          ? [
+              String(notif.user_note || '').trim(),
+              `Devolución al cliente: $${montoDevuelto.toFixed(2)}`,
+            ]
+              .filter(Boolean)
+              .join(' | ')
+          : notif.user_note || '';
 
       const { data: insertedHist, error: histErr } = await supabase
         .from('payments_independent_history')
@@ -3732,7 +3916,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             client_name: clientName,
             seller_id: notif.seller_id || null,
             seller_name: notif.seller?.full_name || 'Vendedor',
-            user_note: notif.user_note || '',
+            user_note: notifUserNoteWithRefund,
             payment_date: notif.payment_date || getLocalTodayDate(),
             amount_usd: montoNum,
             exchange_rate:
@@ -3754,7 +3938,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             transaction_folio: foliosSummary || 'N/A',
             receipt_image_url: notif.receipt_image_url || null,
             original_notif_id: notif.id,
-            notes_breakdown: finalBreakdown,
+            notes_breakdown: notifHistBreakdown,
             approved_by: userData?.user?.id,
             approved_at: new Date().toISOString(),
           },
@@ -3853,9 +4037,21 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       }
 
       if (insertedHist?.id && finalBreakdown.some((b) => b.vale_id)) {
+        const updatedHistBreakdown =
+          montoDevuelto > 0.009
+            ? [
+                ...finalBreakdown,
+                {
+                  is_refund_summary: true,
+                  refund_amount_usd: montoDevuelto,
+                  surplus_total_usd: saldoSobrante,
+                  stored_credit_usd: saldoRestanteCliente,
+                },
+              ]
+            : finalBreakdown;
         await supabase
           .from('payments_independent_history')
-          .update({ notes_breakdown: finalBreakdown })
+          .update({ notes_breakdown: updatedHistBreakdown })
           .eq('id', insertedHist.id);
       }
 
@@ -3960,6 +4156,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     setViewNotifModalData(notif);
     setNotifEditMode(false);
     setDuplicateWarning(null);
+    setNotifRefundEnabled(false);
+    setNotifRefundAmount('');
     try {
       const montoNum = Number(notif.amount_usd) || 0;
       const bsNum = Number(notif.amount_bs) || 0;
@@ -4218,6 +4416,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     });
     setManualAbonoFile(null);
     setManualAbonoHighAmountModal(false);
+    setManualRefundEnabled(false);
+    setManualRefundAmount('');
 
     const clientOpenNotes = cobranzaNotes.filter(
       (n) =>
@@ -4278,15 +4478,25 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       }
     });
     totalAsignado = Number(totalAsignado.toFixed(2));
-    const saldoRestanteCliente = Math.max(
+    const saldoSobrante = Math.max(
       0,
       Number((totalDisponible - totalAsignado).toFixed(2))
+    );
+    const rawRefund = manualRefundEnabled
+      ? Math.max(0, Number(parseFloat(manualRefundAmount) || 0))
+      : 0;
+    const montoDevuelto = Number(Math.min(saldoSobrante, rawRefund).toFixed(2));
+    const saldoRestanteCliente = Math.max(
+      0,
+      Number((saldoSobrante - montoDevuelto).toFixed(2))
     );
     return {
       saldoAnterior,
       abonoActual,
       totalDisponible,
       totalAsignado,
+      saldoSobrante,
+      montoDevuelto,
       saldoRestanteCliente,
     };
   };
@@ -4445,6 +4655,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       saldoAnterior,
       totalDisponible,
       totalAsignado,
+      saldoSobrante,
+      montoDevuelto,
       saldoRestanteCliente,
     } = getManualAbonoSummary();
 
@@ -4523,12 +4735,22 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     if (totalAsignado > totalDisponible + 0.01) {
       return alert('El total asignado supera el saldo disponible.');
     }
-    if (saldoRestanteCliente > 0.009) {
-      const confirmCredit = window.confirm(
-        `Quedará un saldo sin asignar de $${saldoRestanteCliente.toFixed(
-          2
-        )} que se guardará como saldo a favor pendiente del cliente. ¿Desea continuar y guardar el abono con este saldo restante?`
-      );
+    if (saldoRestanteCliente > 0.009 || montoDevuelto > 0.009) {
+      const msgConfirm =
+        montoDevuelto > 0.009 && saldoRestanteCliente > 0.009
+          ? `Se registrará una devolución al cliente de $${montoDevuelto.toFixed(
+              2
+            )} y quedará un saldo a favor de $${saldoRestanteCliente.toFixed(
+              2
+            )}. ¿Desea continuar?`
+          : montoDevuelto > 0.009
+          ? `Se registrará una devolución al cliente de $${montoDevuelto.toFixed(
+              2
+            )} (no quedará saldo a favor en el cliente). ¿Desea continuar?`
+          : `Quedará un saldo sin asignar de $${saldoRestanteCliente.toFixed(
+              2
+            )} que se guardará como saldo a favor pendiente del cliente. ¿Desea continuar y guardar el abono con este saldo restante?`;
+      const confirmCredit = window.confirm(msgConfirm);
       if (!confirmCredit) return;
     }
 
@@ -4616,6 +4838,22 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       const creditDelta = Number(
         (saldoRestanteCliente - saldoAnterior).toFixed(2)
       );
+      const manualHistBreakdown =
+        montoDevuelto > 0.009
+          ? [
+              ...finalBreakdown,
+              {
+                is_refund_summary: true,
+                refund_amount_usd: montoDevuelto,
+                surplus_total_usd: saldoSobrante,
+                stored_credit_usd: saldoRestanteCliente,
+              },
+            ]
+          : finalBreakdown;
+      const manualUserNote =
+        montoDevuelto > 0.009
+          ? `Devolución al cliente: $${montoDevuelto.toFixed(2)}`
+          : '';
 
       const { data: insertedHist, error: histErr } = await supabase
         .from('payments_independent_history')
@@ -4625,6 +4863,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             client_name: abonoModalNote.client?.name || 'N/A',
             seller_id: abonoModalNote.seller_id || null,
             seller_name: abonoModalNote.seller?.full_name || 'Admin Manual',
+            user_note: manualUserNote,
             payment_date: manualAbonoForm.payment_date,
             amount_usd: montoNum,
             exchange_rate:
@@ -4655,7 +4894,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             reference_number: refNum,
             transaction_folio: foliosSummary || 'N/A',
             receipt_image_url: receiptUrl,
-            notes_breakdown: finalBreakdown,
+            notes_breakdown: manualHistBreakdown,
             approved_by: userData?.user?.id,
             approved_at: new Date().toISOString(),
           },
@@ -4753,9 +4992,21 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       }
 
       if (insertedHist?.id && finalBreakdown.some((b) => b.vale_id)) {
+        const updatedHistBreakdown =
+          montoDevuelto > 0.009
+            ? [
+                ...finalBreakdown,
+                {
+                  is_refund_summary: true,
+                  refund_amount_usd: montoDevuelto,
+                  surplus_total_usd: saldoSobrante,
+                  stored_credit_usd: saldoRestanteCliente,
+                },
+              ]
+            : finalBreakdown;
         await supabase
           .from('payments_independent_history')
-          .update({ notes_breakdown: finalBreakdown })
+          .update({ notes_breakdown: updatedHistBreakdown })
           .eq('id', insertedHist.id);
       }
       if (abonoModalNote.client_id) {
@@ -5007,81 +5258,123 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     }
   };
 
-  const handleApplyPackingRevision = async (rev, note) => {
+  const parseRevisionDeliveredQty = (rev) => {
+    const match = String(rev?.notes || '').match(/\[YA_ENTREGADO:(\d+)\]/i);
+    return match ? Math.max(0, Number(match[1])) : 0;
+  };
+
+  const stripDeliveredTag = (notes) =>
+    String(notes || '')
+      .replace(/\[YA_ENTREGADO:\d+\]\s*/gi, '')
+      .trim();
+
+  const applyPackingRevisionsBatch = async (revsToApply, note) => {
     try {
-      if (stagedPackingRevisions.some((r) => r.id === rev.id)) return;
+      const pendingList = (revsToApply || []).filter(
+        (rev) => !stagedPackingRevisions.some((r) => r.id === rev.id)
+      );
+      if (pendingList.length === 0) return;
+
       const discPct = getDiscountPercent(
         String(editNotePaymentDiscount || note.payment_discount || '53.38')
       );
       let nextItems = [...editNoteItems];
       const nextOverrides = { ...stagedInventoryOverrides };
+      const appliedIds = new Set();
+      const appliedRevs = [];
 
-      if (rev.issue_type === 'sin_existencia') {
-        const newQty = Math.max(0, Number(rev.available_qty || 0));
-        if (newQty === 0) {
-          nextItems = nextItems.filter(
-            (it) => it.product_id !== rev.original_product_id
+      for (const rev of pendingList) {
+        const alreadyDelivered = parseRevisionDeliveredQty(rev);
+
+        if (rev.issue_type === 'sin_existencia') {
+          const availableQty = Math.max(0, Number(rev.available_qty || 0));
+          const finalNoteQty = alreadyDelivered + availableQty;
+          if (finalNoteQty === 0) {
+            nextItems = nextItems.filter(
+              (it) => it.product_id !== rev.original_product_id
+            );
+          } else {
+            nextItems = nextItems.map((it) => {
+              if (it.product_id === rev.original_product_id) {
+                return {
+                  ...it,
+                  quantity: finalNoteQty,
+                  total_line_usd:
+                    finalNoteQty * Number(it.discounted_unit_price_usd || 0),
+                };
+              }
+              return it;
+            });
+          }
+          if (rev.original_product_id) {
+            nextOverrides[rev.original_product_id] = 0;
+          }
+          appliedIds.add(rev.id);
+          appliedRevs.push(rev);
+        } else if (rev.issue_type === 'sustitucion') {
+          const subProd = editNoteProductsList.find(
+            (p) => p.id === rev.substitute_product_id
           );
-        } else {
-          nextItems = nextItems.map((it) => {
-            if (it.product_id === rev.original_product_id) {
-              return {
-                ...it,
-                quantity: newQty,
-                total_line_usd:
-                  newQty * Number(it.discounted_unit_price_usd || 0),
-              };
-            }
-            return it;
-          });
-        }
-        // Al guardar la nota, el inventario de este producto quedará en 0
-        if (rev.original_product_id) {
-          nextOverrides[rev.original_product_id] = 0;
-        }
-      } else if (rev.issue_type === 'sustitucion') {
-        nextItems = nextItems.filter(
-          (it) => it.product_id !== rev.original_product_id
-        );
-        const subProd = editNoteProductsList.find(
-          (p) => p.id === rev.substitute_product_id
-        );
-        if (!subProd) {
-          alert('No se encontró el producto sustituto en el catálogo.');
-          return;
-        }
-        const subQty = Math.max(1, Number(rev.substitute_qty || 1));
-        const vuDesc = Number(subProd.price_usd || 0) * (1 - discPct / 100);
-        const existingIdx = nextItems.findIndex(
-          (it) => it.product_id === subProd.id
-        );
-        if (existingIdx > -1) {
-          const combinedQty =
-            Number(nextItems[existingIdx].quantity || 0) + subQty;
-          nextItems[existingIdx] = {
-            ...nextItems[existingIdx],
-            quantity: combinedQty,
-            total_line_usd: combinedQty * vuDesc,
-          };
-        } else {
-          nextItems.push({
-            product_id: subProd.id,
-            code: subProd.code || 'S/C',
-            description: subProd.description || 'Producto',
-            quantity: subQty,
-            unit_price_usd: Number(subProd.price_usd || 0),
-            discounted_unit_price_usd: vuDesc,
-            total_line_usd: subQty * vuDesc,
-          });
-        }
-        // Si se indicó que no había existencia del original (available_qty >= 0), fijar ese inventario al guardar
-        if (rev.original_product_id && Number(rev.available_qty) >= 0) {
-          nextOverrides[rev.original_product_id] = Math.max(
-            0,
-            Number(rev.available_qty)
+          if (!subProd) {
+            alert(
+              `No se encontró el producto sustituto [${rev.substitute_product_code}] en el catálogo.`
+            );
+            continue;
+          }
+          if (alreadyDelivered > 0) {
+            nextItems = nextItems.map((it) => {
+              if (it.product_id === rev.original_product_id) {
+                return {
+                  ...it,
+                  quantity: alreadyDelivered,
+                  total_line_usd:
+                    alreadyDelivered *
+                    Number(it.discounted_unit_price_usd || 0),
+                };
+              }
+              return it;
+            });
+          } else {
+            nextItems = nextItems.filter(
+              (it) => it.product_id !== rev.original_product_id
+            );
+          }
+          const subQty = Math.max(1, Number(rev.substitute_qty || 1));
+          const vuDesc = Number(subProd.price_usd || 0) * (1 - discPct / 100);
+          const existingIdx = nextItems.findIndex(
+            (it) => it.product_id === subProd.id
           );
+          if (existingIdx > -1) {
+            const combinedQty =
+              Number(nextItems[existingIdx].quantity || 0) + subQty;
+            nextItems[existingIdx] = {
+              ...nextItems[existingIdx],
+              quantity: combinedQty,
+              total_line_usd: combinedQty * vuDesc,
+            };
+          } else {
+            nextItems.push({
+              product_id: subProd.id,
+              code: subProd.code || 'S/C',
+              description: subProd.description || 'Producto',
+              quantity: subQty,
+              unit_price_usd: Number(subProd.price_usd || 0),
+              discounted_unit_price_usd: vuDesc,
+              total_line_usd: subQty * vuDesc,
+            });
+          }
+          if (rev.original_product_id && Number(rev.available_qty) >= 0) {
+            nextOverrides[rev.original_product_id] = Math.max(
+              0,
+              Number(rev.available_qty)
+            );
+          }
+          appliedIds.add(rev.id);
+          appliedRevs.push(rev);
         }
       }
+
+      if (appliedRevs.length === 0) return;
 
       // Consolidar por product_id para evitar cualquier duplicado en la nota
       const dedupedMap = new Map();
@@ -5107,16 +5400,27 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       }
       setEditNoteItems(Array.from(dedupedMap.values()));
       setStagedInventoryOverrides(nextOverrides);
-      setStagedPackingRevisions((prev) =>
-        prev.some((r) => r.id === rev.id) ? prev : [...prev, rev]
+      setStagedPackingRevisions((prev) => [
+        ...prev,
+        ...appliedRevs.filter((ar) => !prev.some((p) => p.id === ar.id)),
+      ]);
+      setNotePackingRevisions((prev) =>
+        prev.filter((r) => !appliedIds.has(r.id))
       );
-      setNotePackingRevisions((prev) => prev.filter((r) => r.id !== rev.id));
       showToastSuccess(
-        'Cambios aplicados a la nota. Pulsa "Guardar Cambios N.E." para confirmar y actualizar inventario.'
+        `${appliedRevs.length} cambio(s) aplicado(s) a la nota. Pulsa "Guardar Cambios N.E." para confirmar y actualizar inventario.`
       );
     } catch (err) {
       setErrorMsg('Error aplicando revisión de embalaje: ' + err.message);
     }
+  };
+
+  const handleApplyPackingRevision = async (rev, note) => {
+    await applyPackingRevisionsBatch([rev], note);
+  };
+
+  const handleApplyAllPackingRevisions = async (note) => {
+    await applyPackingRevisionsBatch(notePackingRevisions, note);
   };
 
   const handleDiscardPackingRevision = async (revId) => {
@@ -5527,7 +5831,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       if (String(note.status || '').toLowerCase() === 'aprobada') {
         const { data: existingPackOrders } = await supabase
           .from('packing_orders')
-          .select('id, status')
+          .select('id, status, is_edit_addition')
           .eq('order_id', note.id)
           .order('created_at', { ascending: false });
 
@@ -5544,8 +5848,15 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           existingPackOrders &&
           existingPackOrders.length > 0 &&
           existingPackOrders.some((po) => po.status === 'embalado');
+        const isActiveAnnexMode =
+          dispatchedPackOrders.length > 0 &&
+          activeNonDispatchedOrders.some((po) => po.is_edit_addition);
 
-        if (!isAlreadyDispatched && !isAlreadyPackedInEmbalados) {
+        if (
+          !isAlreadyDispatched &&
+          !isAlreadyPackedInEmbalados &&
+          !isActiveAnnexMode
+        ) {
           const { error: packSyncErr } = await supabase.rpc(
             'sync_packing_order_changes',
             { p_order_id: note.id }
@@ -5554,6 +5865,105 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             console.error(
               'Error sincronizando embalaje tras edición:',
               packSyncErr
+            );
+          }
+        }
+
+        if (isActiveAnnexMode && stagedPackingRevisions.length === 0) {
+          try {
+            const annexOrders = activeNonDispatchedOrders.filter(
+              (po) => po.is_edit_addition
+            );
+            for (const po of annexOrders) {
+              const { data: curAnnexItems } = await supabase
+                .from('packing_order_items')
+                .select('*')
+                .eq('packing_order_id', po.id);
+              const curAnnexMap = new Map(
+                (curAnnexItems || []).map((pi) => [String(pi.product_id), pi])
+              );
+              const desiredMap = new Map();
+              for (const it of editNoteItems) {
+                const k = String(it.product_id);
+                if (desiredMap.has(k)) {
+                  const prev = desiredMap.get(k);
+                  desiredMap.set(k, {
+                    ...prev,
+                    quantity:
+                      Number(prev.quantity || 0) + Number(it.quantity || 0),
+                  });
+                } else {
+                  const prodMeta =
+                    editNoteProductsList.find((x) => x.id === it.product_id) ||
+                    allProductsList.find((x) => x.id === it.product_id);
+                  desiredMap.set(k, {
+                    product_id: it.product_id,
+                    code: prodMeta?.code || it.code || 'S/C',
+                    description:
+                      prodMeta?.description || it.description || 'Producto',
+                    image_url: prodMeta?.image_url || null,
+                    quantity: Number(it.quantity || 0),
+                  });
+                }
+              }
+              for (const [pid, desired] of desiredMap.entries()) {
+                const existing = curAnnexMap.get(pid);
+                const oldTotal = Number(oldQtyMap[pid] || 0);
+                const oldAnnexQty = existing
+                  ? Number(existing.quantity_required || 0)
+                  : 0;
+                const deliveredQty = Math.max(0, oldTotal - oldAnnexQty);
+                const neededAnnexQty = Math.max(
+                  0,
+                  Number(desired.quantity || 0) - deliveredQty
+                );
+                if (neededAnnexQty === 0) {
+                  if (existing) {
+                    await supabase
+                      .from('packing_order_items')
+                      .delete()
+                      .eq('id', existing.id);
+                  }
+                } else if (!existing) {
+                  await supabase.from('packing_order_items').insert({
+                    order_id: note.id,
+                    packing_order_id: po.id,
+                    product_id: desired.product_id,
+                    product_code: desired.code,
+                    product_description: desired.description,
+                    product_image_url: desired.image_url,
+                    quantity_required: neededAnnexQty,
+                    change_type: 'inicial',
+                    checked_by_a: false,
+                    checked_by_b: false,
+                  });
+                } else if (
+                  Number(existing.quantity_required) !== neededAnnexQty
+                ) {
+                  await supabase
+                    .from('packing_order_items')
+                    .update({
+                      quantity_required: neededAnnexQty,
+                      change_type: 'inicial',
+                      checked_by_a: false,
+                      checked_by_b: false,
+                    })
+                    .eq('id', existing.id);
+                }
+              }
+              for (const [pid, existing] of curAnnexMap.entries()) {
+                if (!desiredMap.has(pid)) {
+                  await supabase
+                    .from('packing_order_items')
+                    .delete()
+                    .eq('id', existing.id);
+                }
+              }
+            }
+          } catch (annexSyncErr) {
+            console.warn(
+              'Aviso sincronizando anexo activo en embalaje:',
+              annexSyncErr
             );
           }
         }
@@ -5838,6 +6248,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             }
           } else if (
             changeLines.length > 0 &&
+            stagedPackingRevisions.length === 0 &&
             existingPackOrders &&
             existingPackOrders.length > 0
           ) {
@@ -5928,33 +6339,160 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         }
       }
 
-      // Si había revisiones de embalaje aplicadas al guardar la nota, marcarlas como 'aplicada' y ajustar ítems activos en embalaje
+      // Si había revisiones de embalaje aplicadas al guardar la nota, marcarlas como 'aplicada', ajustar ítems activos y registrar historial completo
       if (stagedPackingRevisions.length > 0) {
         const { data: authData } = await supabase.auth.getUser();
         for (const rev of stagedPackingRevisions) {
-          if (rev.issue_type === 'sin_existencia' && rev.packing_order_id) {
-            const stillInNote = editNoteItems.some(
-              (it) => String(it.product_id) === String(rev.original_product_id)
-            );
-            const adjQty = Math.max(0, Number(rev.available_qty || 0));
-            if (!stillInNote && adjQty === 0) {
+          const alreadyDelivered = parseRevisionDeliveredQty(rev);
+          const adjQty = Math.max(0, Number(rev.available_qty || 0));
+          let historyPackOrderId = rev.packing_order_id || null;
+
+          if (rev.packing_order_id) {
+            if (rev.issue_type === 'sin_existencia') {
+              if (adjQty === 0) {
+                await supabase
+                  .from('packing_order_items')
+                  .delete()
+                  .eq('packing_order_id', rev.packing_order_id)
+                  .eq('product_id', rev.original_product_id);
+              } else {
+                await supabase
+                  .from('packing_order_items')
+                  .update({
+                    quantity_required: adjQty,
+                    change_type: 'inicial',
+                    checked_by_a: false,
+                    checked_by_b: false,
+                  })
+                  .eq('packing_order_id', rev.packing_order_id)
+                  .eq('product_id', rev.original_product_id);
+              }
+            } else if (rev.issue_type === 'sustitucion') {
               await supabase
                 .from('packing_order_items')
                 .delete()
                 .eq('packing_order_id', rev.packing_order_id)
                 .eq('product_id', rev.original_product_id);
+
+              if (rev.substitute_product_id) {
+                const subQty = Math.max(1, Number(rev.substitute_qty || 1));
+                const subProd =
+                  editNoteProductsList.find(
+                    (p) => p.id === rev.substitute_product_id
+                  ) ||
+                  allProductsList.find(
+                    (p) => p.id === rev.substitute_product_id
+                  );
+                const { data: existingSubItem } = await supabase
+                  .from('packing_order_items')
+                  .select('*')
+                  .eq('packing_order_id', rev.packing_order_id)
+                  .eq('product_id', rev.substitute_product_id)
+                  .maybeSingle();
+                if (existingSubItem) {
+                  await supabase
+                    .from('packing_order_items')
+                    .update({
+                      quantity_required:
+                        Number(existingSubItem.quantity_required || 0) + subQty,
+                      change_type: 'sustitucion',
+                      checked_by_a: false,
+                      checked_by_b: false,
+                    })
+                    .eq('id', existingSubItem.id);
+                } else {
+                  await supabase.from('packing_order_items').insert({
+                    order_id: note.id,
+                    packing_order_id: rev.packing_order_id,
+                    product_id: rev.substitute_product_id,
+                    product_code:
+                      rev.substitute_product_code || subProd?.code || 'S/C',
+                    product_description:
+                      rev.substitute_product_description ||
+                      subProd?.description ||
+                      'Producto',
+                    product_image_url: subProd?.image_url || null,
+                    quantity_required: subQty,
+                    change_type: 'sustitucion',
+                    checked_by_a: false,
+                    checked_by_b: false,
+                  });
+                }
+              }
+            }
+
+            const { data: remainingItems } = await supabase
+              .from('packing_order_items')
+              .select('id')
+              .eq('packing_order_id', rev.packing_order_id);
+            if (!remainingItems || remainingItems.length === 0) {
+              await supabase
+                .from('packing_orders')
+                .delete()
+                .eq('id', rev.packing_order_id);
+              historyPackOrderId = null;
             } else {
               await supabase
-                .from('packing_order_items')
+                .from('packing_orders')
                 .update({
-                  quantity_required: adjQty,
-                  checked_by_a: false,
-                  checked_by_b: false,
+                  status: 'por_embalar',
+                  packer_a_id: null,
+                  packer_a_name: null,
+                  packer_b_id: null,
+                  packer_b_name: null,
+                  packer_a_completed_at: null,
+                  started_at: null,
                 })
-                .eq('packing_order_id', rev.packing_order_id)
-                .eq('product_id', rev.original_product_id);
+                .eq('id', rev.packing_order_id);
+              await supabase
+                .from('packing_order_items')
+                .update({ checked_by_a: false, checked_by_b: false })
+                .eq('packing_order_id', rev.packing_order_id);
             }
           }
+
+          const cleanObs = stripDeliveredTag(rev.notes);
+          const histDetail =
+            rev.issue_type === 'sin_existencia'
+              ? alreadyDelivered > 0
+                ? `⚖️ Ajuste por Revisión Admin: [${
+                    rev.original_product_code
+                  }] ${rev.original_product_description} — Se pidieron ${
+                    rev.original_qty
+                  } und. adicionales, pero almacén indicó que solo hay ${adjQty} und. (ajustado de ${
+                    rev.original_qty
+                  } → ${adjQty} und. a preparar). Sumadas a las ${alreadyDelivered} und. que ya tiene el cliente, la N.E. queda en ${
+                    alreadyDelivered + adjQty
+                  } und. totales.${cleanObs ? ` | Obs: ${cleanObs}` : ''}`
+                : `⚖️ Ajuste por Revisión Admin: [${
+                    rev.original_product_code
+                  }] ${rev.original_product_description} — Se pidieron ${
+                    rev.original_qty
+                  } und., ajustado a ${adjQty} und. por falta de existencia en almacén (inventario fijado en 0).${
+                    cleanObs ? ` | Obs: ${cleanObs}` : ''
+                  }`
+              : `⚖️ Sustitución por Revisión Admin: [${
+                  rev.original_product_code
+                }] ${rev.original_product_description} (${
+                  rev.original_qty
+                } und.) sustituido por [${rev.substitute_product_code}] ${
+                  rev.substitute_product_description
+                } (${rev.substitute_qty} und.).${
+                  alreadyDelivered > 0
+                    ? ` El cliente conserva ${alreadyDelivered} und. ya entregadas del producto original.`
+                    : ''
+                }${cleanObs ? ` | Obs: ${cleanObs}` : ''}`;
+
+          await supabase.from('packing_history').insert({
+            packing_order_id: historyPackOrderId,
+            order_id: note.id,
+            event_type: 'modificado_admin',
+            actor_name: 'Administrador',
+            product_code: rev.original_product_code || null,
+            product_description: rev.original_product_description || null,
+            details: histDetail,
+          });
+
           await supabase
             .from('packing_revision_requests')
             .update({
@@ -6412,7 +6950,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
               <button
                 type="button"
-                onClick={() => onMove(idx, 'up')}
+                onClick={() => onMove && onMove(idx, 'up')}
                 disabled={idx === 0}
                 style={{
                   background: '#f3f4f6',
@@ -6426,7 +6964,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
               </button>
               <button
                 type="button"
-                onClick={() => onMove(idx, 'down')}
+                onClick={() => onMove && onMove(idx, 'down')}
                 disabled={idx === items.length - 1}
                 style={{
                   background: '#f3f4f6',
@@ -6490,9 +7028,12 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             {isEditable ? (
               <input
                 type="number"
+                inputMode="numeric"
                 min="1"
                 value={item.quantity}
-                onChange={(e) => onQtyChange(item.product_id, e.target.value)}
+                onChange={(e) =>
+                  onQtyChange && onQtyChange(item.product_id, e.target.value)
+                }
                 style={{
                   width: '50px',
                   padding: '2px',
@@ -7996,7 +8537,13 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                   No hay productos añadidos.
                 </div>
               ) : (
-                renderProductCards(neCart, true, handleRemoveFromCartCreateNe)
+                renderProductCards(
+                  neCart,
+                  true,
+                  handleRemoveFromCartCreateNe,
+                  handleMoveCartItem,
+                  handleUpdateCartQuantity
+                )
               )}
             </div>
 
@@ -8766,16 +9313,78 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                       border: '1px solid #059669',
                       color: '#065F46',
                       borderRadius: '8px',
-                      padding: '10px 14px',
+                      padding: '12px 14px',
                       marginBottom: '12px',
                       fontSize: '12px',
-                      fontWeight: '700',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
                     }}
                   >
-                    ✓ {stagedPackingRevisions.length} ajuste(s) de Revisión de
-                    Embalaje cargado(s) en la nota. Haz clic en{' '}
-                    <strong>"Guardar Cambios N.E."</strong> al final para
-                    actualizar el inventario y el historial.
+                    <div style={{ fontWeight: '800' }}>
+                      ✓ {stagedPackingRevisions.length} ajuste(s) aplicado(s) en
+                      esta nota (pendiente de guardar). Esto es lo que sucederá
+                      al pulsar <strong>"Guardar Cambios N.E."</strong>:
+                    </div>
+                    <ul
+                      style={{
+                        margin: 0,
+                        paddingLeft: '18px',
+                        lineHeight: '1.45',
+                      }}
+                    >
+                      {stagedPackingRevisions.map((sRev) => {
+                        const deliv = parseRevisionDeliveredQty(sRev);
+                        const avail = Math.max(
+                          0,
+                          Number(sRev.available_qty || 0)
+                        );
+                        return (
+                          <li key={`staged-sum-${sRev.id}`}>
+                            {sRev.issue_type === 'sin_existencia' ? (
+                              deliv > 0 ? (
+                                <>
+                                  <strong>
+                                    [{sRev.original_product_code}]
+                                  </strong>{' '}
+                                  {sRev.original_product_description}: Cliente
+                                  ya tiene <strong>{deliv} und.</strong> +
+                                  almacén preparará{' '}
+                                  <strong>{avail} und.</strong> → N.E. queda en{' '}
+                                  <strong>{deliv + avail} und.</strong> totales
+                                  e inventario en <strong>0</strong>.
+                                </>
+                              ) : (
+                                <>
+                                  <strong>
+                                    [{sRev.original_product_code}]
+                                  </strong>{' '}
+                                  {sRev.original_product_description}: Ajustado
+                                  de {sRev.original_qty} →{' '}
+                                  <strong>{avail} und.</strong> en la N.E. e
+                                  inventario fijado en <strong>0</strong>.
+                                </>
+                              )
+                            ) : (
+                              <>
+                                <strong>[{sRev.original_product_code}]</strong>{' '}
+                                {sRev.original_product_description} → Sustituido
+                                por{' '}
+                                <strong>
+                                  [{sRev.substitute_product_code}]
+                                </strong>{' '}
+                                {sRev.substitute_product_description} (
+                                <strong>{sRev.substitute_qty} und.</strong>)
+                                {deliv > 0
+                                  ? ` (conserva ${deliv} und. ya entregadas del original)`
+                                  : ''}
+                                .
+                              </>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
                   </div>
                 )}
                 {notePackingRevisions.length > 0 && (
@@ -8795,17 +9404,63 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                       style={{
                         display: 'flex',
                         alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
                         gap: '8px',
-                        color: '#991B1B',
-                        fontWeight: '900',
-                        fontSize: '14px',
                       }}
                     >
-                      <AlertTriangle size={18} color="#DC2626" />
-                      <span>
-                        Revisión de Embalaje Pendiente (
-                        {notePackingRevisions.length})
-                      </span>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          color: '#991B1B',
+                          fontWeight: '900',
+                          fontSize: '14px',
+                        }}
+                      >
+                        <AlertTriangle size={18} color="#DC2626" />
+                        <span>
+                          Revisión de Embalaje Pendiente (
+                          {notePackingRevisions.length})
+                        </span>
+                      </div>
+                      {notePackingRevisions.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleApplyAllPackingRevisions(editingNote)
+                          }
+                          disabled={loading}
+                          style={{
+                            padding: '8px 14px',
+                            backgroundColor: '#DC2626',
+                            color: '#FFFFFF',
+                            border: 'none',
+                            borderRadius: '6px',
+                            fontSize: '12px',
+                            fontWeight: '800',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Aplicar Todos los Cambios (
+                          {notePackingRevisions.length})
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '12px',
+                        color: '#7F1D1D',
+                        backgroundColor: '#FEE2E2',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        lineHeight: '1.4',
+                      }}
+                    >
+                      Se muestran todos los cambios solicitados por almacén para
+                      esta nota. Revisa qué ocurrirá con cada producto antes de
+                      aplicar y guardar:
                     </div>
                     {notePackingRevisions.map((rev) => (
                       <div
@@ -8847,85 +9502,142 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                             · {new Date(rev.created_at).toLocaleString()}
                           </span>
                         </div>
-                        {rev.issue_type === 'sin_existencia' ? (
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: '#991B1B',
-                              backgroundColor: '#FEF2F2',
-                              padding: '8px 10px',
-                              borderRadius: '6px',
-                              lineHeight: '1.45',
-                            }}
-                          >
-                            <div>
-                              <strong>Motivo:</strong> No hay existencia
-                              suficiente en almacén.
-                            </div>
-                            <div>
-                              <strong>Existencia física reportada:</strong>{' '}
-                              {rev.available_qty} und. (de {rev.original_qty}{' '}
-                              pedidas).
-                            </div>
-                            <div>
-                              <strong>Acción al aplicar:</strong> Ajusta la N.E.
-                              a <strong>{rev.available_qty} und.</strong>
-                              {Number(rev.available_qty) === 0
-                                ? ' (elimina la línea)'
-                                : ''}
-                              , pone el inventario de este producto en{' '}
-                              <strong>0</strong>, recalcula totales y actualiza
-                              el historial.
-                            </div>
-                          </div>
-                        ) : (
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: '#92400E',
-                              backgroundColor: '#FFFBEB',
-                              padding: '8px 10px',
-                              borderRadius: '6px',
-                              lineHeight: '1.45',
-                            }}
-                          >
-                            <div>
-                              <strong>Motivo:</strong> Sustitución de producto.
-                            </div>
-                            <div>
-                              <strong>Producto sustituto:</strong> [
-                              {rev.substitute_product_code}]{' '}
-                              {rev.substitute_product_description} —{' '}
-                              <strong>{rev.substitute_qty} und.</strong>
-                            </div>
-                            <div>
-                              <strong>Situación del producto original:</strong>{' '}
-                              {Number(rev.available_qty) >= 0
-                                ? `No hay existencia suficiente. Al aplicar, el inventario del original se actualizará a ${rev.available_qty} und.`
-                                : `Sí hay existencia (sustitución por otro motivo). Al aplicar, se restaurarán ${rev.original_qty} und. al inventario del original.`}
-                            </div>
-                            <div>
-                              <strong>Acción al aplicar:</strong> Reemplaza el
-                              producto en la N.E., descuenta{' '}
-                              {rev.substitute_qty} und. del sustituto, recalcula
-                              totales y actualiza el historial.
-                            </div>
-                          </div>
-                        )}
-                        {rev.notes && (
-                          <div
-                            style={{
-                              fontSize: '11px',
-                              color: '#374151',
-                              backgroundColor: '#F3F4F6',
-                              padding: '6px 8px',
-                              borderRadius: '6px',
-                            }}
-                          >
-                            <strong>Observación del embalador:</strong>{' '}
-                            {rev.notes}
-                          </div>
-                        )}
+                        {(() => {
+                          const alreadyDelivered =
+                            parseRevisionDeliveredQty(rev);
+                          const availQty = Math.max(
+                            0,
+                            Number(rev.available_qty || 0)
+                          );
+                          const totalAfter = alreadyDelivered + availQty;
+                          const cleanNotes = stripDeliveredTag(rev.notes);
+                          return (
+                            <>
+                              {rev.issue_type === 'sin_existencia' ? (
+                                <div
+                                  style={{
+                                    fontSize: '12px',
+                                    color: '#991B1B',
+                                    backgroundColor: '#FEF2F2',
+                                    padding: '8px 10px',
+                                    borderRadius: '6px',
+                                    lineHeight: '1.45',
+                                  }}
+                                >
+                                  <div>
+                                    <strong>Motivo:</strong> No hay existencia
+                                    suficiente en almacén
+                                    {alreadyDelivered > 0
+                                      ? ' (Anexo post-despacho)'
+                                      : ''}
+                                    .
+                                  </div>
+                                  {alreadyDelivered > 0 && (
+                                    <div>
+                                      <strong>
+                                        Ya entregado / enviado al cliente:
+                                      </strong>{' '}
+                                      {alreadyDelivered} und.
+                                    </div>
+                                  )}
+                                  <div>
+                                    <strong>
+                                      Existencia física reportada:
+                                    </strong>{' '}
+                                    {availQty} und. (de {rev.original_qty}{' '}
+                                    pedidas
+                                    {alreadyDelivered > 0 ? ' en anexo' : ''}).
+                                  </div>
+                                  <div>
+                                    <strong>Acción al aplicar:</strong>{' '}
+                                    {alreadyDelivered > 0 ? (
+                                      <>
+                                        Almacén preparará{' '}
+                                        <strong>{availQty} und.</strong>{' '}
+                                        adicionales. Sumadas a las{' '}
+                                        <strong>{alreadyDelivered} und.</strong>{' '}
+                                        que ya tiene el cliente, la N.E. quedará
+                                        en <strong>{totalAfter} und.</strong>{' '}
+                                        totales, y el inventario quedará en{' '}
+                                        <strong>0</strong>.
+                                      </>
+                                    ) : (
+                                      <>
+                                        Ajusta la N.E. a{' '}
+                                        <strong>{availQty} und.</strong>
+                                        {availQty === 0
+                                          ? ' (elimina la línea)'
+                                          : ''}
+                                        , pone el inventario de este producto en{' '}
+                                        <strong>0</strong>, recalcula totales y
+                                        actualiza el historial.
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div
+                                  style={{
+                                    fontSize: '12px',
+                                    color: '#92400E',
+                                    backgroundColor: '#FFFBEB',
+                                    padding: '8px 10px',
+                                    borderRadius: '6px',
+                                    lineHeight: '1.45',
+                                  }}
+                                >
+                                  <div>
+                                    <strong>Motivo:</strong> Sustitución de
+                                    producto.
+                                  </div>
+                                  {alreadyDelivered > 0 && (
+                                    <div>
+                                      <strong>
+                                        Ya entregado del original:
+                                      </strong>{' '}
+                                      {alreadyDelivered} und. (se conservan en
+                                      la N.E.).
+                                    </div>
+                                  )}
+                                  <div>
+                                    <strong>Producto sustituto:</strong> [
+                                    {rev.substitute_product_code}]{' '}
+                                    {rev.substitute_product_description} —{' '}
+                                    <strong>{rev.substitute_qty} und.</strong>
+                                  </div>
+                                  <div>
+                                    <strong>
+                                      Situación del producto original:
+                                    </strong>{' '}
+                                    {Number(rev.available_qty) >= 0
+                                      ? `No hay existencia suficiente. Al aplicar, el inventario del original se actualizará a ${rev.available_qty} und.`
+                                      : `Sí hay existencia (sustitución por otro motivo). Al aplicar, se restaurarán ${rev.original_qty} und. al inventario del original.`}
+                                  </div>
+                                  <div>
+                                    <strong>Acción al aplicar:</strong>{' '}
+                                    {alreadyDelivered > 0
+                                      ? `Mantiene ${alreadyDelivered} und. ya entregadas del original, agrega ${rev.substitute_qty} und. del sustituto en N.E. y anexo, y actualiza el historial.`
+                                      : `Reemplaza el producto en la N.E., descuenta ${rev.substitute_qty} und. del sustituto, recalcula totales y actualiza el historial.`}
+                                  </div>
+                                </div>
+                              )}
+                              {cleanNotes && (
+                                <div
+                                  style={{
+                                    fontSize: '11px',
+                                    color: '#374151',
+                                    backgroundColor: '#F3F4F6',
+                                    padding: '6px 8px',
+                                    borderRadius: '6px',
+                                  }}
+                                >
+                                  <strong>Observación del embalador:</strong>{' '}
+                                  {cleanNotes}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                         <div
                           style={{
                             display: 'flex',
@@ -9566,7 +10278,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                         renderProductCards(
                           editNoteItems,
                           true,
-                          handleEditNoteRemoveItem
+                          handleEditNoteRemoveItem,
+                          handleMoveEditItem,
+                          handleUpdateEditItemQuantity
                         )
                       )}
                     </div>
@@ -10891,7 +11605,23 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                               color: '#059669',
                             }}
                           >
-                            ${Number(item.amount_usd).toFixed(2)}
+                            <div>${Number(item.amount_usd).toFixed(2)}</div>
+                            {getHistoryRefundAmount(item) > 0 && (
+                              <div
+                                style={{
+                                  fontSize: '10px',
+                                  color: '#B45309',
+                                  backgroundColor: '#FEF3C7',
+                                  padding: '2px 6px',
+                                  borderRadius: '4px',
+                                  marginTop: '3px',
+                                  width: 'fit-content',
+                                }}
+                              >
+                                ↩️ Devuelto: $
+                                {getHistoryRefundAmount(item).toFixed(2)}
+                              </div>
+                            )}
                           </td>
                           <td style={{ padding: '10px 14px' }}>
                             {item.payment_method}
@@ -11031,6 +11761,17 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                             style={{ color: '#059669', fontWeight: '700' }}
                           >
                             ${Number(item.amount_usd).toFixed(2)}
+                            {getHistoryRefundAmount(item) > 0 && (
+                              <div
+                                style={{
+                                  fontSize: '10px',
+                                  color: '#B45309',
+                                }}
+                              >
+                                ↩️ Devuelto: $
+                                {getHistoryRefundAmount(item).toFixed(2)}
+                              </div>
+                            )}
                           </span>
                         </div>
                         <div className="admin-mobile-card-row">
@@ -11199,16 +11940,78 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                       border: '1px solid #059669',
                       color: '#065F46',
                       borderRadius: '8px',
-                      padding: '10px 14px',
+                      padding: '12px 14px',
                       marginBottom: '12px',
                       fontSize: '12px',
-                      fontWeight: '700',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
                     }}
                   >
-                    ✓ {stagedPackingRevisions.length} ajuste(s) de Revisión de
-                    Embalaje cargado(s) en la nota. Haz clic en{' '}
-                    <strong>"Guardar Cambios N.E."</strong> al final para
-                    actualizar el inventario y el historial.
+                    <div style={{ fontWeight: '800' }}>
+                      ✓ {stagedPackingRevisions.length} ajuste(s) aplicado(s) en
+                      esta nota (pendiente de guardar). Esto es lo que sucederá
+                      al pulsar <strong>"Guardar Cambios N.E."</strong>:
+                    </div>
+                    <ul
+                      style={{
+                        margin: 0,
+                        paddingLeft: '18px',
+                        lineHeight: '1.45',
+                      }}
+                    >
+                      {stagedPackingRevisions.map((sRev) => {
+                        const deliv = parseRevisionDeliveredQty(sRev);
+                        const avail = Math.max(
+                          0,
+                          Number(sRev.available_qty || 0)
+                        );
+                        return (
+                          <li key={`staged-sum-${sRev.id}`}>
+                            {sRev.issue_type === 'sin_existencia' ? (
+                              deliv > 0 ? (
+                                <>
+                                  <strong>
+                                    [{sRev.original_product_code}]
+                                  </strong>{' '}
+                                  {sRev.original_product_description}: Cliente
+                                  ya tiene <strong>{deliv} und.</strong> +
+                                  almacén preparará{' '}
+                                  <strong>{avail} und.</strong> → N.E. queda en{' '}
+                                  <strong>{deliv + avail} und.</strong> totales
+                                  e inventario en <strong>0</strong>.
+                                </>
+                              ) : (
+                                <>
+                                  <strong>
+                                    [{sRev.original_product_code}]
+                                  </strong>{' '}
+                                  {sRev.original_product_description}: Ajustado
+                                  de {sRev.original_qty} →{' '}
+                                  <strong>{avail} und.</strong> en la N.E. e
+                                  inventario fijado en <strong>0</strong>.
+                                </>
+                              )
+                            ) : (
+                              <>
+                                <strong>[{sRev.original_product_code}]</strong>{' '}
+                                {sRev.original_product_description} → Sustituido
+                                por{' '}
+                                <strong>
+                                  [{sRev.substitute_product_code}]
+                                </strong>{' '}
+                                {sRev.substitute_product_description} (
+                                <strong>{sRev.substitute_qty} und.</strong>)
+                                {deliv > 0
+                                  ? ` (conserva ${deliv} und. ya entregadas del original)`
+                                  : ''}
+                                .
+                              </>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
                   </div>
                 )}
                 {notePackingRevisions.length > 0 && (
@@ -11228,17 +12031,63 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                       style={{
                         display: 'flex',
                         alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
                         gap: '8px',
-                        color: '#991B1B',
-                        fontWeight: '900',
-                        fontSize: '14px',
                       }}
                     >
-                      <AlertTriangle size={18} color="#DC2626" />
-                      <span>
-                        Revisión de Embalaje Pendiente (
-                        {notePackingRevisions.length})
-                      </span>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          color: '#991B1B',
+                          fontWeight: '900',
+                          fontSize: '14px',
+                        }}
+                      >
+                        <AlertTriangle size={18} color="#DC2626" />
+                        <span>
+                          Revisión de Embalaje Pendiente (
+                          {notePackingRevisions.length})
+                        </span>
+                      </div>
+                      {notePackingRevisions.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleApplyAllPackingRevisions(editingNote)
+                          }
+                          disabled={loading}
+                          style={{
+                            padding: '8px 14px',
+                            backgroundColor: '#DC2626',
+                            color: '#FFFFFF',
+                            border: 'none',
+                            borderRadius: '6px',
+                            fontSize: '12px',
+                            fontWeight: '800',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Aplicar Todos los Cambios (
+                          {notePackingRevisions.length})
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '12px',
+                        color: '#7F1D1D',
+                        backgroundColor: '#FEE2E2',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        lineHeight: '1.4',
+                      }}
+                    >
+                      Se muestran todos los cambios solicitados por almacén para
+                      esta nota. Revisa qué ocurrirá con cada producto antes de
+                      aplicar y guardar:
                     </div>
                     {notePackingRevisions.map((rev) => (
                       <div
@@ -11280,85 +12129,142 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                             · {new Date(rev.created_at).toLocaleString()}
                           </span>
                         </div>
-                        {rev.issue_type === 'sin_existencia' ? (
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: '#991B1B',
-                              backgroundColor: '#FEF2F2',
-                              padding: '8px 10px',
-                              borderRadius: '6px',
-                              lineHeight: '1.45',
-                            }}
-                          >
-                            <div>
-                              <strong>Motivo:</strong> No hay existencia
-                              suficiente en almacén.
-                            </div>
-                            <div>
-                              <strong>Existencia física reportada:</strong>{' '}
-                              {rev.available_qty} und. (de {rev.original_qty}{' '}
-                              pedidas).
-                            </div>
-                            <div>
-                              <strong>Acción al aplicar:</strong> Ajusta la N.E.
-                              a <strong>{rev.available_qty} und.</strong>
-                              {Number(rev.available_qty) === 0
-                                ? ' (elimina la línea)'
-                                : ''}
-                              , pone el inventario de este producto en{' '}
-                              <strong>0</strong>, recalcula totales y actualiza
-                              el historial.
-                            </div>
-                          </div>
-                        ) : (
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: '#92400E',
-                              backgroundColor: '#FFFBEB',
-                              padding: '8px 10px',
-                              borderRadius: '6px',
-                              lineHeight: '1.45',
-                            }}
-                          >
-                            <div>
-                              <strong>Motivo:</strong> Sustitución de producto.
-                            </div>
-                            <div>
-                              <strong>Producto sustituto:</strong> [
-                              {rev.substitute_product_code}]{' '}
-                              {rev.substitute_product_description} —{' '}
-                              <strong>{rev.substitute_qty} und.</strong>
-                            </div>
-                            <div>
-                              <strong>Situación del producto original:</strong>{' '}
-                              {Number(rev.available_qty) >= 0
-                                ? `No hay existencia suficiente. Al aplicar, el inventario del original se actualizará a ${rev.available_qty} und.`
-                                : `Sí hay existencia (sustitución por otro motivo). Al aplicar, se restaurarán ${rev.original_qty} und. al inventario del original.`}
-                            </div>
-                            <div>
-                              <strong>Acción al aplicar:</strong> Reemplaza el
-                              producto en la N.E., descuenta{' '}
-                              {rev.substitute_qty} und. del sustituto, recalcula
-                              totales y actualiza el historial.
-                            </div>
-                          </div>
-                        )}
-                        {rev.notes && (
-                          <div
-                            style={{
-                              fontSize: '11px',
-                              color: '#374151',
-                              backgroundColor: '#F3F4F6',
-                              padding: '6px 8px',
-                              borderRadius: '6px',
-                            }}
-                          >
-                            <strong>Observación del embalador:</strong>{' '}
-                            {rev.notes}
-                          </div>
-                        )}
+                        {(() => {
+                          const alreadyDelivered =
+                            parseRevisionDeliveredQty(rev);
+                          const availQty = Math.max(
+                            0,
+                            Number(rev.available_qty || 0)
+                          );
+                          const totalAfter = alreadyDelivered + availQty;
+                          const cleanNotes = stripDeliveredTag(rev.notes);
+                          return (
+                            <>
+                              {rev.issue_type === 'sin_existencia' ? (
+                                <div
+                                  style={{
+                                    fontSize: '12px',
+                                    color: '#991B1B',
+                                    backgroundColor: '#FEF2F2',
+                                    padding: '8px 10px',
+                                    borderRadius: '6px',
+                                    lineHeight: '1.45',
+                                  }}
+                                >
+                                  <div>
+                                    <strong>Motivo:</strong> No hay existencia
+                                    suficiente en almacén
+                                    {alreadyDelivered > 0
+                                      ? ' (Anexo post-despacho)'
+                                      : ''}
+                                    .
+                                  </div>
+                                  {alreadyDelivered > 0 && (
+                                    <div>
+                                      <strong>
+                                        Ya entregado / enviado al cliente:
+                                      </strong>{' '}
+                                      {alreadyDelivered} und.
+                                    </div>
+                                  )}
+                                  <div>
+                                    <strong>
+                                      Existencia física reportada:
+                                    </strong>{' '}
+                                    {availQty} und. (de {rev.original_qty}{' '}
+                                    pedidas
+                                    {alreadyDelivered > 0 ? ' en anexo' : ''}).
+                                  </div>
+                                  <div>
+                                    <strong>Acción al aplicar:</strong>{' '}
+                                    {alreadyDelivered > 0 ? (
+                                      <>
+                                        Almacén preparará{' '}
+                                        <strong>{availQty} und.</strong>{' '}
+                                        adicionales. Sumadas a las{' '}
+                                        <strong>{alreadyDelivered} und.</strong>{' '}
+                                        que ya tiene el cliente, la N.E. quedará
+                                        en <strong>{totalAfter} und.</strong>{' '}
+                                        totales, y el inventario quedará en{' '}
+                                        <strong>0</strong>.
+                                      </>
+                                    ) : (
+                                      <>
+                                        Ajusta la N.E. a{' '}
+                                        <strong>{availQty} und.</strong>
+                                        {availQty === 0
+                                          ? ' (elimina la línea)'
+                                          : ''}
+                                        , pone el inventario de este producto en{' '}
+                                        <strong>0</strong>, recalcula totales y
+                                        actualiza el historial.
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div
+                                  style={{
+                                    fontSize: '12px',
+                                    color: '#92400E',
+                                    backgroundColor: '#FFFBEB',
+                                    padding: '8px 10px',
+                                    borderRadius: '6px',
+                                    lineHeight: '1.45',
+                                  }}
+                                >
+                                  <div>
+                                    <strong>Motivo:</strong> Sustitución de
+                                    producto.
+                                  </div>
+                                  {alreadyDelivered > 0 && (
+                                    <div>
+                                      <strong>
+                                        Ya entregado del original:
+                                      </strong>{' '}
+                                      {alreadyDelivered} und. (se conservan en
+                                      la N.E.).
+                                    </div>
+                                  )}
+                                  <div>
+                                    <strong>Producto sustituto:</strong> [
+                                    {rev.substitute_product_code}]{' '}
+                                    {rev.substitute_product_description} —{' '}
+                                    <strong>{rev.substitute_qty} und.</strong>
+                                  </div>
+                                  <div>
+                                    <strong>
+                                      Situación del producto original:
+                                    </strong>{' '}
+                                    {Number(rev.available_qty) >= 0
+                                      ? `No hay existencia suficiente. Al aplicar, el inventario del original se actualizará a ${rev.available_qty} und.`
+                                      : `Sí hay existencia (sustitución por otro motivo). Al aplicar, se restaurarán ${rev.original_qty} und. al inventario del original.`}
+                                  </div>
+                                  <div>
+                                    <strong>Acción al aplicar:</strong>{' '}
+                                    {alreadyDelivered > 0
+                                      ? `Mantiene ${alreadyDelivered} und. ya entregadas del original, agrega ${rev.substitute_qty} und. del sustituto en N.E. y anexo, y actualiza el historial.`
+                                      : `Reemplaza el producto en la N.E., descuenta ${rev.substitute_qty} und. del sustituto, recalcula totales y actualiza el historial.`}
+                                  </div>
+                                </div>
+                              )}
+                              {cleanNotes && (
+                                <div
+                                  style={{
+                                    fontSize: '11px',
+                                    color: '#374151',
+                                    backgroundColor: '#F3F4F6',
+                                    padding: '6px 8px',
+                                    borderRadius: '6px',
+                                  }}
+                                >
+                                  <strong>Observación del embalador:</strong>{' '}
+                                  {cleanNotes}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                         <div
                           style={{
                             display: 'flex',
@@ -12087,7 +12993,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                         renderProductCards(
                           editNoteItems,
                           true,
-                          handleEditNoteRemoveItem
+                          handleEditNoteRemoveItem,
+                          handleMoveEditItem,
+                          handleUpdateEditItemQuantity
                         )
                       )}
                     </div>
@@ -13654,23 +14562,6 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             <div
               style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
             >
-              {/* Efecto para calcular beneficiarios cuando cambia la lista o el ciclo */}
-              <useEffect>
-                {(() => {
-                  const calculateAll = async () => {
-                    const newMap = {};
-                    for (const note of liquidatedNotesList) {
-                      const pending = await getPendingHierarchicalBeneficiaries(
-                        note.id
-                      );
-                      newMap[note.id] = pending;
-                    }
-                    setPendingBeneficiariesMap(newMap);
-                  };
-                  if (liquidatedNotesList.length > 0) calculateAll();
-                })()}
-              </useEffect>
-
               <div
                 style={{
                   backgroundColor: '#fffbeb',
@@ -13737,7 +14628,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                     </tr>
                   </thead>
                   <tbody>
-                    {liquidatedNotesList.length === 0 ? (
+                    {liquidatedNotesList.filter(
+                      (n) => (pendingBeneficiariesMap[n.id] || []).length > 0
+                    ).length === 0 ? (
                       <tr>
                         <td
                           colSpan="7"
@@ -13752,105 +14645,113 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                         </td>
                       </tr>
                     ) : (
-                      liquidatedNotesList.map((note) => (
-                        <tr
-                          key={note.id}
-                          style={{ borderBottom: '1px solid #e5e7eb' }}
-                        >
-                          <td
-                            style={{ padding: '12px 14px', fontWeight: 'bold' }}
+                      liquidatedNotesList
+                        .filter(
+                          (n) =>
+                            (pendingBeneficiariesMap[n.id] || []).length > 0
+                        )
+                        .map((note) => (
+                          <tr
+                            key={note.id}
+                            style={{ borderBottom: '1px solid #e5e7eb' }}
                           >
-                            #{note.transaction_number}
-                          </td>
-                          <td style={{ padding: '12px 14px' }}>
-                            {note.client?.name || 'Cliente'}
-                          </td>
-                          <td style={{ padding: '12px 14px' }}>
-                            {note.seller?.full_name || 'Vendedor'}
-                          </td>
-                          <td style={{ padding: '12px 14px' }}>
-                            {new Date(note.created_at).toLocaleDateString()}
-                          </td>
-                          <td
-                            style={{
-                              padding: '12px 14px',
-                              fontWeight: 'bold',
-                              color: '#059669',
-                            }}
-                          >
-                            ${Number(note.final_price_usd).toFixed(2)}
-                          </td>
-                          <td style={{ padding: '12px 14px' }}>
-                            {pendingBeneficiariesMap[note.id] ? (
-                              pendingBeneficiariesMap[note.id].length > 0 ? (
-                                <div
-                                  style={{
-                                    display: 'flex',
-                                    flexWrap: 'wrap',
-                                    gap: '4px',
-                                  }}
-                                >
-                                  {pendingBeneficiariesMap[note.id].map(
-                                    (name, idx) => (
-                                      <span
-                                        key={idx}
-                                        style={{
-                                          background: '#fee2e2',
-                                          color: '#b91c1c',
-                                          padding: '2px 6px',
-                                          borderRadius: '4px',
-                                          fontSize: '11px',
-                                          fontWeight: 'bold',
-                                        }}
-                                      >
-                                        {name}
-                                      </span>
-                                    )
-                                  )}
-                                </div>
-                              ) : (
-                                <span
-                                  style={{
-                                    color: '#059669',
-                                    fontSize: '12px',
-                                    fontWeight: 'bold',
-                                  }}
-                                >
-                                  ✓ Todos liquidados
-                                </span>
-                              )
-                            ) : (
-                              <span
-                                style={{ fontSize: '12px', color: '#6b7280' }}
-                              >
-                                Calculando...
-                              </span>
-                            )}
-                          </td>
-                          <td
-                            style={{
-                              padding: '12px 14px',
-                              textAlign: 'center',
-                            }}
-                          >
-                            <button
-                              onClick={() => handleDeleteNoteComplete(note)}
+                            <td
                               style={{
-                                padding: '6px 10px',
-                                backgroundColor: '#dc2626',
-                                color: '#fff',
-                                border: 'none',
-                                borderRadius: '4px',
-                                fontSize: '11px',
+                                padding: '12px 14px',
                                 fontWeight: 'bold',
-                                cursor: 'pointer',
                               }}
                             >
-                              Eliminar
-                            </button>
-                          </td>
-                        </tr>
-                      ))
+                              #{note.transaction_number}
+                            </td>
+                            <td style={{ padding: '12px 14px' }}>
+                              {note.client?.name || 'Cliente'}
+                            </td>
+                            <td style={{ padding: '12px 14px' }}>
+                              {note.seller?.full_name || 'Vendedor'}
+                            </td>
+                            <td style={{ padding: '12px 14px' }}>
+                              {new Date(note.created_at).toLocaleDateString()}
+                            </td>
+                            <td
+                              style={{
+                                padding: '12px 14px',
+                                fontWeight: 'bold',
+                                color: '#059669',
+                              }}
+                            >
+                              ${Number(note.final_price_usd).toFixed(2)}
+                            </td>
+                            <td style={{ padding: '12px 14px' }}>
+                              {pendingBeneficiariesMap[note.id] ? (
+                                pendingBeneficiariesMap[note.id].length > 0 ? (
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      flexWrap: 'wrap',
+                                      gap: '4px',
+                                    }}
+                                  >
+                                    {pendingBeneficiariesMap[note.id].map(
+                                      (name, idx) => (
+                                        <span
+                                          key={idx}
+                                          style={{
+                                            background: '#fee2e2',
+                                            color: '#b91c1c',
+                                            padding: '2px 6px',
+                                            borderRadius: '4px',
+                                            fontSize: '11px',
+                                            fontWeight: 'bold',
+                                          }}
+                                        >
+                                          {name}
+                                        </span>
+                                      )
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span
+                                    style={{
+                                      color: '#059669',
+                                      fontSize: '12px',
+                                      fontWeight: 'bold',
+                                    }}
+                                  >
+                                    ✓ Todos liquidados
+                                  </span>
+                                )
+                              ) : (
+                                <span
+                                  style={{ fontSize: '12px', color: '#6b7280' }}
+                                >
+                                  Calculando...
+                                </span>
+                              )}
+                            </td>
+                            <td
+                              style={{
+                                padding: '12px 14px',
+                                textAlign: 'center',
+                              }}
+                            >
+                              <button
+                                onClick={() => handleDeleteNoteComplete(note)}
+                                style={{
+                                  padding: '6px 10px',
+                                  backgroundColor: '#dc2626',
+                                  color: '#fff',
+                                  border: 'none',
+                                  borderRadius: '4px',
+                                  fontSize: '11px',
+                                  fontWeight: 'bold',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                Eliminar
+                              </button>
+                            </td>
+                          </tr>
+                        ))
                     )}
                   </tbody>
                 </table>
@@ -13858,7 +14759,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
 
               {/* Contenedor Móvil (CORREGIDO: Añadida clase admin-mobile-cards) */}
               <div className="admin-mobile-cards">
-                {liquidatedNotesList.length === 0 ? (
+                {liquidatedNotesList.filter(
+                  (n) => (pendingBeneficiariesMap[n.id] || []).length > 0
+                ).length === 0 ? (
                   <div
                     style={{
                       textAlign: 'center',
@@ -13869,65 +14772,71 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                     No hay notas pendientes.
                   </div>
                 ) : (
-                  liquidatedNotesList.map((note) => (
-                    <div key={note.id} className="admin-mobile-card">
-                      <div className="admin-mobile-card-header">
-                        N.E. #{note.transaction_number}
+                  liquidatedNotesList
+                    .filter(
+                      (n) => (pendingBeneficiariesMap[n.id] || []).length > 0
+                    )
+                    .map((note) => (
+                      <div key={note.id} className="admin-mobile-card">
+                        <div className="admin-mobile-card-header">
+                          N.E. #{note.transaction_number}
+                        </div>
+                        <div className="admin-mobile-card-row">
+                          <span className="admin-mobile-card-label">
+                            Cliente
+                          </span>
+                          <span className="admin-mobile-card-value">
+                            {note.client?.name || 'Cliente'}
+                          </span>
+                        </div>
+                        <div className="admin-mobile-card-row">
+                          <span className="admin-mobile-card-label">
+                            Vendedor
+                          </span>
+                          <span className="admin-mobile-card-value">
+                            {note.seller?.full_name || 'Vendedor'}
+                          </span>
+                        </div>
+                        <div className="admin-mobile-card-row">
+                          <span className="admin-mobile-card-label">Monto</span>
+                          <span
+                            className="admin-mobile-card-value"
+                            style={{ color: '#059669', fontWeight: 'bold' }}
+                          >
+                            ${Number(note.final_price_usd).toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="admin-mobile-card-row">
+                          <span className="admin-mobile-card-label">
+                            Falta Liquidar a:
+                          </span>
+                          <span className="admin-mobile-card-value">
+                            {pendingBeneficiariesMap[note.id]
+                              ? pendingBeneficiariesMap[note.id].join(', ') ||
+                                'Nadie (Listo)'
+                              : 'Calculando...'}
+                          </span>
+                        </div>
+                        <div className="admin-mobile-card-actions">
+                          <button
+                            onClick={() => handleDeleteNoteComplete(note)}
+                            className="admin-action-btn-mobile"
+                            style={{
+                              padding: '6px 10px',
+                              backgroundColor: '#dc2626',
+                              color: '#fff',
+                              border: 'none',
+                              borderRadius: '4px',
+                              fontSize: '11px',
+                              fontWeight: 'bold',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Eliminar
+                          </button>
+                        </div>
                       </div>
-                      <div className="admin-mobile-card-row">
-                        <span className="admin-mobile-card-label">Cliente</span>
-                        <span className="admin-mobile-card-value">
-                          {note.client?.name || 'Cliente'}
-                        </span>
-                      </div>
-                      <div className="admin-mobile-card-row">
-                        <span className="admin-mobile-card-label">
-                          Vendedor
-                        </span>
-                        <span className="admin-mobile-card-value">
-                          {note.seller?.full_name || 'Vendedor'}
-                        </span>
-                      </div>
-                      <div className="admin-mobile-card-row">
-                        <span className="admin-mobile-card-label">Monto</span>
-                        <span
-                          className="admin-mobile-card-value"
-                          style={{ color: '#059669', fontWeight: 'bold' }}
-                        >
-                          ${Number(note.final_price_usd).toFixed(2)}
-                        </span>
-                      </div>
-                      <div className="admin-mobile-card-row">
-                        <span className="admin-mobile-card-label">
-                          Falta Liquidar a:
-                        </span>
-                        <span className="admin-mobile-card-value">
-                          {pendingBeneficiariesMap[note.id]
-                            ? pendingBeneficiariesMap[note.id].join(', ') ||
-                              'Nadie (Listo)'
-                            : 'Calculando...'}
-                        </span>
-                      </div>
-                      <div className="admin-mobile-card-actions">
-                        <button
-                          onClick={() => handleDeleteNoteComplete(note)}
-                          className="admin-action-btn-mobile"
-                          style={{
-                            padding: '6px 10px',
-                            backgroundColor: '#dc2626',
-                            color: '#fff',
-                            border: 'none',
-                            borderRadius: '4px',
-                            fontSize: '11px',
-                            fontWeight: 'bold',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          Eliminar
-                        </button>
-                      </div>
-                    </div>
-                  ))
+                    ))
                 )}
               </div>
             </div>
@@ -16370,6 +17279,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             abonoActual,
             totalDisponible,
             totalAsignado,
+            saldoSobrante,
+            montoDevuelto,
             saldoRestanteCliente,
           } = getNotifTotalsSummary(
             viewNotifModalData,
@@ -17171,22 +18082,121 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                   </div>
                 </div>
 
-                {saldoRestanteCliente > 0.009 && (
+                {saldoSobrante > 0.009 && (
                   <div
                     style={{
-                      backgroundColor: '#ECFDF5',
-                      border: '1px solid #6EE7B7',
-                      color: '#065F46',
-                      padding: '8px 12px',
-                      borderRadius: '6px',
+                      backgroundColor: '#FFFBEB',
+                      border: '1px solid #FDE68A',
+                      color: '#78350F',
+                      padding: '10px 12px',
+                      borderRadius: '8px',
                       fontSize: '12px',
-                      fontWeight: '700',
                       marginBottom: '12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
                     }}
                   >
-                    ℹ️ Quedará un saldo pendiente/a favor del cliente de{' '}
-                    <strong>${saldoRestanteCliente.toFixed(2)}</strong> sin
-                    asignar al aprobar este abono.
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                      }}
+                    >
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          fontWeight: '800',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={notifRefundEnabled}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setNotifRefundEnabled(checked);
+                            setNotifRefundAmount(
+                              checked ? saldoSobrante.toFixed(2) : ''
+                            );
+                          }}
+                        />
+                        Hacer devolución al cliente del saldo sobrante ($
+                        {saldoSobrante.toFixed(2)})
+                      </label>
+                      {notifRefundEnabled && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                          }}
+                        >
+                          <span style={{ fontWeight: '700' }}>
+                            Monto devuelto ($):
+                          </span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            max={saldoSobrante}
+                            value={notifRefundAmount}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              if (raw === '') {
+                                setNotifRefundAmount('');
+                                return;
+                              }
+                              const num = parseFloat(raw);
+                              if (!isNaN(num) && num > saldoSobrante) {
+                                setNotifRefundAmount(saldoSobrante.toFixed(2));
+                              } else {
+                                setNotifRefundAmount(raw);
+                              }
+                            }}
+                            style={{
+                              width: '95px',
+                              padding: '5px 8px',
+                              borderRadius: '6px',
+                              border: '1px solid #F59E0B',
+                              fontWeight: '800',
+                              backgroundColor: '#FFFFFF',
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <div style={{ fontWeight: '700' }}>
+                      {montoDevuelto > 0.009 ? (
+                        <>
+                          💸 Se devolverá{' '}
+                          <strong>${montoDevuelto.toFixed(2)}</strong> al
+                          cliente.{' '}
+                          {saldoRestanteCliente > 0.009 ? (
+                            <>
+                              Saldo restante que quedará a favor del cliente:{' '}
+                              <strong>
+                                ${saldoRestanteCliente.toFixed(2)}
+                              </strong>
+                              .
+                            </>
+                          ) : (
+                            <>No quedará saldo a favor en el cliente ($0.00).</>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          ℹ️ Quedará un saldo pendiente/a favor del cliente de{' '}
+                          <strong>${saldoRestanteCliente.toFixed(2)}</strong>{' '}
+                          sin asignar al aprobar este abono.
+                        </>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -17819,6 +18829,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             abonoActual,
             totalDisponible,
             totalAsignado,
+            saldoSobrante,
+            montoDevuelto,
             saldoRestanteCliente,
           } = getManualAbonoSummary();
 
@@ -18508,21 +19520,124 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                     </div>
                   </div>
 
-                  {saldoRestanteCliente > 0.009 && (
+                  {saldoSobrante > 0.009 && (
                     <div
                       style={{
-                        backgroundColor: '#ECFDF5',
-                        border: '1px solid #6EE7B7',
-                        color: '#065F46',
-                        padding: '8px 12px',
-                        borderRadius: '6px',
+                        backgroundColor: '#FFFBEB',
+                        border: '1px solid #FDE68A',
+                        color: '#78350F',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
                         fontSize: '12px',
-                        fontWeight: '700',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
                       }}
                     >
-                      ℹ️ Quedará un saldo pendiente/a favor del cliente de{' '}
-                      <strong>${saldoRestanteCliente.toFixed(2)}</strong> sin
-                      asignar al guardar este abono.
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: '8px',
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            fontWeight: '800',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={manualRefundEnabled}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setManualRefundEnabled(checked);
+                              setManualRefundAmount(
+                                checked ? saldoSobrante.toFixed(2) : ''
+                              );
+                            }}
+                          />
+                          Hacer devolución al cliente del saldo sobrante ($
+                          {saldoSobrante.toFixed(2)})
+                        </label>
+                        {manualRefundEnabled && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                            }}
+                          >
+                            <span style={{ fontWeight: '700' }}>
+                              Monto devuelto ($):
+                            </span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              max={saldoSobrante}
+                              value={manualRefundAmount}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                if (raw === '') {
+                                  setManualRefundAmount('');
+                                  return;
+                                }
+                                const num = parseFloat(raw);
+                                if (!isNaN(num) && num > saldoSobrante) {
+                                  setManualRefundAmount(
+                                    saldoSobrante.toFixed(2)
+                                  );
+                                } else {
+                                  setManualRefundAmount(raw);
+                                }
+                              }}
+                              style={{
+                                width: '95px',
+                                padding: '5px 8px',
+                                borderRadius: '6px',
+                                border: '1px solid #F59E0B',
+                                fontWeight: '800',
+                                backgroundColor: '#FFFFFF',
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ fontWeight: '700' }}>
+                        {montoDevuelto > 0.009 ? (
+                          <>
+                            💸 Se devolverá{' '}
+                            <strong>${montoDevuelto.toFixed(2)}</strong> al
+                            cliente.{' '}
+                            {saldoRestanteCliente > 0.009 ? (
+                              <>
+                                Saldo restante que quedará a favor del cliente:{' '}
+                                <strong>
+                                  ${saldoRestanteCliente.toFixed(2)}
+                                </strong>
+                                .
+                              </>
+                            ) : (
+                              <>
+                                No quedará saldo a favor en el cliente ($0.00).
+                              </>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            ℹ️ Quedará un saldo pendiente/a favor del cliente de{' '}
+                            <strong>${saldoRestanteCliente.toFixed(2)}</strong>{' '}
+                            sin asignar al guardar este abono.
+                          </>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -19152,6 +20267,12 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                   historyDetailModal.previous_client_credit_usd || 0
                 ).toFixed(2)}
               </div>
+              {getHistoryRefundAmount(historyDetailModal) > 0 && (
+                <div style={{ color: '#B45309' }}>
+                  <strong>Devolución al Cliente:</strong> -$
+                  {getHistoryRefundAmount(historyDetailModal).toFixed(2)}
+                </div>
+              )}
               <div>
                 <strong>Saldo Nuevo Cliente:</strong> $
                 {Number(historyDetailModal.new_client_credit_usd || 0).toFixed(
@@ -19175,32 +20296,38 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
             >
               <strong style={{ fontSize: '13px' }}>Notas Afectadas:</strong>
               {Array.isArray(historyDetailModal.notes_breakdown) &&
-              historyDetailModal.notes_breakdown.length > 0 ? (
-                historyDetailModal.notes_breakdown.map((b, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      border: '1px solid #E5E7EB',
-                      borderRadius: '8px',
-                      padding: '10px',
-                      fontSize: '12px',
-                    }}
-                  >
-                    <div style={{ fontWeight: '900', marginBottom: '4px' }}>
-                      N.E. #{b.transaction_number} — Abonado: $
-                      {Number(b.applied_amount_usd || 0).toFixed(2)} (
-                      {b.closed_by_this_payment ? 'Cerró la nota' : 'Abonada'})
+              historyDetailModal.notes_breakdown.filter(
+                (b) => !b?.is_refund_summary
+              ).length > 0 ? (
+                historyDetailModal.notes_breakdown
+                  .filter((b) => !b?.is_refund_summary)
+                  .map((b, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        border: '1px solid #E5E7EB',
+                        borderRadius: '8px',
+                        padding: '10px',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <div style={{ fontWeight: '900', marginBottom: '4px' }}>
+                        N.E. #{b.transaction_number} — Abonado: $
+                        {Number(b.applied_amount_usd || 0).toFixed(2)} (
+                        {b.closed_by_this_payment ? 'Cerró la nota' : 'Abonada'}
+                        )
+                      </div>
+                      <div style={{ color: '#4B5563' }}>
+                        % Descuento: {b.applied_payment_discount}% | Desc.
+                        Especial: $
+                        {Number(b.applied_special_discount_usd || 0).toFixed(2)}{' '}
+                        | Final: $
+                        {Number(b.new_final_price_usd || 0).toFixed(2)} | Saldo
+                        Restante: $
+                        {Number(b.new_balance_due_usd || 0).toFixed(2)}
+                      </div>
                     </div>
-                    <div style={{ color: '#4B5563' }}>
-                      % Descuento: {b.applied_payment_discount}% | Desc.
-                      Especial: $
-                      {Number(b.applied_special_discount_usd || 0).toFixed(2)} |
-                      Final: ${Number(b.new_final_price_usd || 0).toFixed(2)} |
-                      Saldo Restante: $
-                      {Number(b.new_balance_due_usd || 0).toFixed(2)}
-                    </div>
-                  </div>
-                ))
+                  ))
               ) : (
                 <div style={{ fontSize: '12px', color: '#6B7280' }}>
                   Folio registrado: #{historyDetailModal.transaction_folio}
@@ -19993,9 +21120,21 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                           marginTop: '2px',
                         }}
                       >
-                        {rev.issue_type === 'sin_existencia'
-                          ? `Sin existencia suficiente: Pedido ${rev.original_qty} und. → Quedan ${rev.available_qty} und.`
-                          : `Sustituir ${rev.original_qty} und. por [${rev.substitute_product_code}] ${rev.substitute_product_description} (${rev.substitute_qty} und.)`}
+                        {(() => {
+                          const delQty = parseRevisionDeliveredQty(rev);
+                          if (rev.issue_type === 'sin_existencia') {
+                            return delQty > 0
+                              ? `Ya entregadas: ${delQty} und. | Anexo pidió ${
+                                  rev.original_qty
+                                } und. → Almacén reporta ${
+                                  rev.available_qty
+                                } und. (N.E. → ${
+                                  delQty + Number(rev.available_qty || 0)
+                                } und.)`
+                              : `Sin existencia suficiente: Pedido ${rev.original_qty} und. → Quedan ${rev.available_qty} und.`;
+                          }
+                          return `Sustituir ${rev.original_qty} und. por [${rev.substitute_product_code}] ${rev.substitute_product_description} (${rev.substitute_qty} und.)`;
+                        })()}
                       </div>
                     </div>
                     <button
