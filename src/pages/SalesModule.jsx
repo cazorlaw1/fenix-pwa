@@ -2,6 +2,7 @@ import { notificarAdminNuevaNota } from '../services/notificationService';
 import React, { useState, useEffect, useRef } from 'react';
 import { createClient } from '@supabase/supabase-js';
 import { useAuth } from '../context/AuthContext';
+import { useLoader } from '../context/LoaderContext';
 import {
   Users,
   UserPlus,
@@ -298,6 +299,7 @@ function SearchableDropdown({
 
 export default function SalesModule() {
   const { user, role } = useAuth();
+  const { showLoader, hideLoader } = useLoader();
   // Referencias para el menú móvil
   const mobileMenuRef = useRef(null);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -607,18 +609,28 @@ export default function SalesModule() {
   // ---------------------------------------------------------------------------
   useEffect(() => {
     if (!user) return;
-    fetchGlobalSettings();
-    fetchEstimatedFolio();
-    fetchSellers();
-    fetchClients();
-    fetchPotenciales();
-    fetchProducts();
-    fetchSalesHistory();
-    fetchComisionesYVales();
-    fetchPaymentNotifications();
-    fetchSellerAbonosHistory();
-    fetchUserSettlementHistory();
-    fetchIndependentValesHistory();
+    const loadInitialData = async () => {
+      showLoader('Cargando módulo de ventas...');
+      try {
+        await Promise.all([
+          fetchGlobalSettings(),
+          fetchEstimatedFolio(),
+          fetchSellers(),
+          fetchClients(),
+          fetchPotenciales(),
+          fetchProducts(),
+          fetchSalesHistory(),
+          fetchComisionesYVales(),
+          fetchPaymentNotifications(),
+          fetchSellerAbonosHistory(),
+          fetchUserSettlementHistory(),
+          fetchIndependentValesHistory(),
+        ]);
+      } finally {
+        hideLoader();
+      }
+    };
+    loadInitialData();
   }, [user, role]);
 
   const fetchGlobalSettings = async () => {
@@ -778,7 +790,27 @@ export default function SalesModule() {
           const c53g = Number(inv.comm_53_gross_usd || 0);
           const c23g = Number(inv.comm_23_gross_usd || 0);
           const pctB = Number(inv.user?.pct_bombillos || 3) / 100;
-          const estTotalNe = pctB > 0 ? c53g / pctB + c23g / pctB : 0;
+          let estTotalNe = pctB > 0 ? c53g / pctB + c23g / pctB : 0;
+          if (
+            Array.isArray(inv.breakdown_notes) &&
+            inv.breakdown_notes.length > 0
+          ) {
+            const fullSum = inv.breakdown_notes.reduce(
+              (s, n) =>
+                s +
+                Number(
+                  n.total_base_usd ||
+                    n.total_without_discount ||
+                    n.subtotal ||
+                    n.final_price_usd ||
+                    n.total ||
+                    n.amount ||
+                    0
+                ),
+              0
+            );
+            if (fullSum > 0) estTotalNe = fullSum;
+          }
           return {
             id: inv.invoice_code,
             dbId: inv.id,
@@ -897,7 +929,7 @@ export default function SalesModule() {
   const currentUserRole = sellerProfile?.role || role || 'vendedor';
 
   const totalNeFromHistory = salesHistory.reduce(
-    (acc, n) => acc + (Number(n.final_price_usd) || 0),
+    (acc, n) => acc + (Number(n.total_base_usd ?? n.final_price_usd) || 0),
     0
   );
   const totalNeFromSettlements = userSettlementHistory.reduce(
@@ -999,6 +1031,7 @@ export default function SalesModule() {
       return;
     }
     setLoading(true);
+    showLoader('Guardando cliente...');
     try {
       const normalizeDoc = (val) =>
         String(val || '')
@@ -1085,6 +1118,7 @@ export default function SalesModule() {
       setMessage({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1120,6 +1154,7 @@ export default function SalesModule() {
       return;
     }
     setLoading(true);
+    showLoader('Actualizando cliente...');
     try {
       let ciUrl = editClientModal.clientData.ci_photo_url;
       let rifUrl = editClientModal.clientData.rif_photo_url;
@@ -1177,6 +1212,7 @@ export default function SalesModule() {
       setMessage({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1185,6 +1221,7 @@ export default function SalesModule() {
       return;
     }
     setLoading(true);
+    showLoader('Eliminando cliente...');
     try {
       const { data: activeOrders, error: ordersErr } = await supabase
         .from('sales_orders')
@@ -1247,6 +1284,7 @@ export default function SalesModule() {
       });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1266,6 +1304,7 @@ export default function SalesModule() {
       return;
     }
     setLoading(true);
+    showLoader('Guardando cliente potencial...');
     try {
       let adjuntoUrl = null;
       if (potencialFile) {
@@ -1298,6 +1337,7 @@ export default function SalesModule() {
       setMessage({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1331,6 +1371,7 @@ export default function SalesModule() {
       return;
     }
     setLoading(true);
+    showLoader('Registrando visita...');
     try {
       let adjuntoUrl = null;
       if (file) {
@@ -1380,6 +1421,7 @@ export default function SalesModule() {
       setMessage({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1415,6 +1457,7 @@ export default function SalesModule() {
       return;
     }
     setLoading(true);
+    showLoader('Convirtiendo a cliente oficial...');
     try {
       const ciUrl = await uploadFile(convertCiFile, 'documents', 'ci');
       const rifUrl = await uploadFile(convertRifFile, 'documents', 'rif');
@@ -1450,6 +1493,7 @@ export default function SalesModule() {
       setMessage({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1554,6 +1598,7 @@ export default function SalesModule() {
     if (!neGpsLocation)
       return alert('Debe extraer la ubicación GPS para enviar la propuesta.');
     setLoading(true);
+    showLoader('Enviando nota de entrega...');
     try {
       // Verificar stock actual antes de crear la nota
       const cartProdIds = neCart.map((i) => i.product_id).filter(Boolean);
@@ -1710,6 +1755,7 @@ export default function SalesModule() {
       setMessage({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1717,8 +1763,9 @@ export default function SalesModule() {
   // LÓGICA DE EDICIÓN MEDIANTE MODAL CON AJUSTE DE INVENTARIO POR DIFERENCIA
   // ---------------------------------------------------------------------------
   const handleOpenEditNeModal = async (nota) => {
+    setLoading(true);
+    showLoader('Cargando nota de entrega...');
     try {
-      setLoading(true);
       const { data: items, error } = await supabase
         .from('order_items')
         .select('*, products(code, description)')
@@ -1760,6 +1807,7 @@ export default function SalesModule() {
       });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1869,9 +1917,9 @@ export default function SalesModule() {
     );
     const discountAmount = Math.max(0, totalBase - finalPrice);
 
+    setLoading(true);
+    showLoader('Guardando cambios en N.E...');
     try {
-      setLoading(true);
-
       // 1. Obtener cantidades anteriores en BD y calcular deltas de inventario
       const { data: oldItems, error: oldItemsErr } = await supabase
         .from('order_items')
@@ -1988,6 +2036,7 @@ export default function SalesModule() {
       });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -2011,6 +2060,7 @@ export default function SalesModule() {
       return;
     }
     setLoading(true);
+    showLoader('Eliminando nota de entrega...');
     try {
       // Revertir inventario al eliminar manualmente cualquier nota (pendiente, rechazada, aprobada, etc.)
       const { data: items, error: itemsErr } = await supabase
@@ -2054,13 +2104,14 @@ export default function SalesModule() {
       });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
   const handleDownloadPDF = async (nota) => {
+    setLoading(true);
+    showLoader('Generando PDF...');
     try {
-      setLoading(true);
-
       const discountPct = getDiscountPercent(
         String(nota.payment_discount || '53.38')
       );
@@ -2281,13 +2332,14 @@ export default function SalesModule() {
       alert('Error al generar PDF: ' + err.message);
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
   const handleSendPDF = async (nota) => {
+    setLoading(true);
+    showLoader('Preparando PDF...');
     try {
-      setLoading(true);
-
       const discountPct = getDiscountPercent(
         String(nota.payment_discount || '53.38')
       );
@@ -2542,12 +2594,14 @@ export default function SalesModule() {
       alert('Error al generar o compartir el PDF: ' + err.message);
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
   const handlePrintCapturedInvoicePDF = async (histItem) => {
+    setLoading(true);
+    showLoader('Generando factura PDF...');
     try {
-      setLoading(true);
       if (!window.html2pdf) {
         await new Promise((resolve, reject) => {
           const script = document.createElement('script');
@@ -2574,6 +2628,7 @@ export default function SalesModule() {
       alert('Error al generar PDF de factura histórica: ' + err.message);
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -2590,6 +2645,7 @@ export default function SalesModule() {
     setTimeout(() => setValesLocked(false), 5000);
 
     setLoading(true);
+    showLoader('Enviando solicitud de vale...');
     try {
       const { error } = await supabase.from('vales').insert([
         {
@@ -2632,6 +2688,7 @@ export default function SalesModule() {
       setMessage({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -2644,6 +2701,7 @@ export default function SalesModule() {
     setTimeout(() => setValesLocked(false), 5000);
 
     setLoading(true);
+    showLoader('Solicitando vale...');
     try {
       const { error } = await supabase.from('vales').insert([
         {
@@ -2684,6 +2742,7 @@ export default function SalesModule() {
       setMessage({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -3301,6 +3360,7 @@ export default function SalesModule() {
     abonoSubmittingRef.current = true;
     setNotifLocked(true);
     setLoading(true);
+    showLoader('Enviando notificación de abono...');
     try {
       const receiptUrl = await uploadFile(abonoFile, 'visits', 'abonos');
       const { error: notifErr } = await supabase
@@ -3388,6 +3448,7 @@ export default function SalesModule() {
       abonoSubmittingRef.current = false;
       setNotifLocked(false);
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -3501,6 +3562,7 @@ export default function SalesModule() {
     const { clientId, fieldName, url: oldUrl } = imageModal;
     if (!clientId || !fieldName) return;
     setLoading(true);
+    showLoader('Actualizando imagen...');
     try {
       let bucket = 'documents';
       let folder = 'adicional';
@@ -3533,6 +3595,7 @@ export default function SalesModule() {
       });
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 

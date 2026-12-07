@@ -76,6 +76,9 @@ export default function Navbar() {
               <NavLink to="/ventas" className={desktopLinkStyle}>
                 Ventas
               </NavLink>
+              <NavLink to="/embalaje" className={desktopLinkStyle}>
+                Embalaje
+              </NavLink>
               <NavLink to="/perfil" className={desktopLinkStyle}>
                 Perfil
               </NavLink>
@@ -149,7 +152,7 @@ export default function Navbar() {
         />
       )}
 
-      {/* PANLE LATERAL MÓVIL (DESPLIEGUE DESDE LA DERECHA) */}
+      {/* PANEL LATERAL MÓVIL (DESPLIEGUE DESDE LA DERECHA) */}
       <aside
         className={`fixed top-0 right-0 w-72 h-full bg-white z-50 shadow-2xl transform transition-transform duration-300 ease-in-out md:hidden flex flex-col justify-between ${
           isMenuOpen ? 'translate-x-0' : 'translate-x-full'
@@ -227,6 +230,14 @@ export default function Navbar() {
               className={mobileLinkStyle}
             >
               <span>Ventas</span>
+              <span className="text-xs text-zinc-400">➔</span>
+            </NavLink>
+            <NavLink
+              to="/embalaje"
+              onClick={closeMenu}
+              className={mobileLinkStyle}
+            >
+              <span>Embalaje y Despacho</span>
               <span className="text-xs text-zinc-400">➔</span>
             </NavLink>
             <NavLink

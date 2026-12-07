@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { useLoader } from '../context/LoaderContext';
 import { supabase } from '../lib/supabase';
 
 const ESTADOS_VENEZUELA = [
@@ -30,6 +31,7 @@ const ESTADOS_VENEZUELA = [
 ];
 
 export default function Profile() {
+  const { showLoader, hideLoader } = useLoader();
   const { user, profile, fetchProfile } = useAuth();
 
   // Estados de datos
@@ -130,6 +132,7 @@ export default function Profile() {
     }
 
     setUploadingAvatar(true);
+    showLoader('Subiendo foto de perfil...');
     try {
       await deleteOldFile(avatarUrl, AVATAR_BUCKET);
       const newUrl = await uploadFile(file, AVATAR_BUCKET);
@@ -139,6 +142,7 @@ export default function Profile() {
       setMessage(`Error al subir la foto: ${err.message}`);
     } finally {
       setUploadingAvatar(false);
+      hideLoader();
       if (avatarInputRef.current) avatarInputRef.current.value = '';
     }
   };
@@ -153,6 +157,7 @@ export default function Profile() {
     }
 
     setUploadingCi(true);
+    showLoader('Subiendo documento de CI...');
     setImageError(false);
     try {
       await deleteOldFile(ciUrl, CI_BUCKET);
@@ -163,6 +168,7 @@ export default function Profile() {
       setMessage(`Error al subir la CI: ${err.message}`);
     } finally {
       setUploadingCi(false);
+      hideLoader();
       if (ciInputRef.current) ciInputRef.current.value = '';
     }
   };
@@ -170,6 +176,7 @@ export default function Profile() {
   const handleSave = async (e) => {
     e.preventDefault();
     setSaving(true);
+    showLoader('Guardando perfil...');
     setMessage('');
     try {
       const { error } = await supabase
@@ -190,6 +197,7 @@ export default function Profile() {
       setMessage(`Error: ${err.message}`);
     } finally {
       setSaving(false);
+      hideLoader();
     }
   };
 

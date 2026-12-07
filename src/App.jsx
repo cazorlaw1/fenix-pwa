@@ -25,6 +25,7 @@ import AdminModule from './pages/AdminModule';
 import Vendedores from './pages/Vendedores';
 import SalesModule from './pages/SalesModule';
 import FinancialReports from './pages/FinancialReports';
+import EmbalajeModule from './pages/EmbalajeModule';
 
 function Unauthorized() {
   return (
@@ -465,6 +466,26 @@ export default function App() {
                 />
                 <Layout>
                   <SalesModule />
+                </Layout>
+              </>
+            }
+          />
+          <Route
+            path="/embalaje"
+            element={
+              <>
+                <RoleProtectedRoute
+                  allowedRoles={[
+                    'administrador',
+                    'tecnico',
+                    'gerente',
+                    'supervisor',
+                    'vendedor',
+                    'stock',
+                  ]}
+                />
+                <Layout>
+                  <EmbalajeModule />
                 </Layout>
               </>
             }

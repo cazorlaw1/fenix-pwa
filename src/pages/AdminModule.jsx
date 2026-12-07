@@ -393,6 +393,13 @@ export default function AdminModule() {
   const [assignReason, setAssignReason] = useState('');
   const [assignLinkedOrderId, setAssignLinkedOrderId] = useState('');
   const [settlementModalData, setSettlementModalData] = useState(null);
+  const [settlementOwnPctOverrides, setSettlementOwnPctOverrides] = useState(
+    {}
+  );
+  const [settlementHierPctOverrides, setSettlementHierPctOverrides] = useState(
+    {}
+  );
+  const [editingSettlementPct, setEditingSettlementPct] = useState(null);
   const [sueldoFijoCurrency, setSueldoFijoCurrency] = useState('USD');
   const [penaltyChargeMethod, setPenaltyChargeMethod] = useState('53.38');
   const [historyInvoiceModalData, setHistoryInvoiceModalData] = useState(null);
@@ -2135,7 +2142,10 @@ export default function AdminModule() {
   };
 
   // --- E. AJUSTE EN CALCULAR COMISIONES JERÁRQUICAS (CÁLCULO HÍBRIDO) ---
-  const calculateHierarchyCommissionsForUser = (parentUser) => {
+  const calculateHierarchyCommissionsForUser = (
+    parentUser,
+    hierPctOverrides = {}
+  ) => {
     const config = hierarchyConfigsMap[parentUser.id];
     const excIds = hierarchyAssignmentsList
       .filter(
@@ -2191,7 +2201,24 @@ export default function AdminModule() {
     let hierarchyCommissionUsd = 0;
 
     const evaluatedOrders = allSubordinateOrders.map((o) => {
-      const evalRes = evaluateHierarchyCommissionForOrder(o, parentUser.id);
+      const baseEval = evaluateHierarchyCommissionForOrder(o, parentUser.id);
+      const hasOverride = Object.prototype.hasOwnProperty.call(
+        hierPctOverrides || {},
+        o.id
+      );
+      const overridePct = hasOverride
+        ? Math.max(0, Number(hierPctOverrides[o.id]) || 0)
+        : baseEval.pctUsed;
+      const finalCommUsd = hasOverride
+        ? Number(o.final_price_usd || 0) * (overridePct / 100)
+        : baseEval.commissionUsd;
+      const evalRes = {
+        ...baseEval,
+        defaultPctUsed: baseEval.pctUsed,
+        pctUsed: overridePct,
+        commissionUsd: finalCommUsd,
+        isManualOverride: hasOverride && overridePct !== baseEval.pctUsed,
+      };
       const pd = String(evalRes.paymentDiscount);
       if (pd === '53.38') hierarchyCommissionUsd53 += evalRes.commissionUsd;
       else if (pd === '23.08')
@@ -2237,7 +2264,9 @@ export default function AdminModule() {
     userPenalties = [],
     sfCurr = sueldoFijoCurrency,
     rateVal = bcvRateUsd,
-    penChargeMethod = penaltyChargeMethod
+    penChargeMethod = penaltyChargeMethod,
+    ownPctOverrides = {},
+    hierPctOverrides = {}
   ) => {
     let comm53GrossUsd = 0;
     let comm23GrossUsd = 0;
@@ -2250,10 +2279,17 @@ export default function AdminModule() {
     let valesDeduction10Usd = 0;
     let valesDeduction0Usd = 0;
 
-    // Sumar comisiones propias por nota
+    // Sumar comisiones propias por nota (respetando ajustes temporales de % en la factura)
     userNotes.forEach((n) => {
       const mode = String(n.payment_discount || '53.38');
-      const commission = calcOrderCommissionUSD(n, user);
+      const hasOverride = Object.prototype.hasOwnProperty.call(
+        ownPctOverrides || {},
+        n.id
+      );
+      const commission = hasOverride
+        ? Number(n.final_price_usd || 0) *
+          (Math.max(0, Number(ownPctOverrides[n.id]) || 0) / 100)
+        : calcOrderCommissionUSD(n, user);
       if (mode === '53.38') comm53GrossUsd += commission;
       else if (mode === '23.08') comm23GrossUsd += commission;
       else if (mode === '10') comm10GrossUsd += commission;
@@ -2286,7 +2322,10 @@ export default function AdminModule() {
       0
     );
 
-    const hierarchyData = calculateHierarchyCommissionsForUser(user);
+    const hierarchyData = calculateHierarchyCommissionsForUser(
+      user,
+      hierPctOverrides
+    );
 
     // Asignar cada penalización a la modalidad de su N.E. asociada o al 53.38% por defecto
     let penDeduction53 = 0;
@@ -2410,6 +2449,9 @@ export default function AdminModule() {
   };
 
   const handleOpenSettlementModal = (user) => {
+    setSettlementOwnPctOverrides({});
+    setSettlementHierPctOverrides({});
+    setEditingSettlementPct(null);
     const userNotes = getClosedNotesForUserAndCycle(user.id);
     const userVales = getApprovedValesForUserAndCycle(user.id);
     const userPenalties = getApprovedPenaltiesForUserAndCycle(user.id);
@@ -2421,10 +2463,40 @@ export default function AdminModule() {
       userPenalties,
       sueldoFijoCurrency,
       bcvRateUsd,
-      penaltyChargeMethod
+      penaltyChargeMethod,
+      {},
+      {}
     );
 
     setSettlementModalData(details);
+  };
+
+  const handleChangeSettlementNotePct = (type, orderId, rawValue) => {
+    if (!settlementModalData) return;
+    const parsed = rawValue === '' ? 0 : Math.max(0, Number(rawValue) || 0);
+    let nextOwn = settlementOwnPctOverrides;
+    let nextHier = settlementHierPctOverrides;
+
+    if (type === 'own') {
+      nextOwn = { ...settlementOwnPctOverrides, [orderId]: parsed };
+      setSettlementOwnPctOverrides(nextOwn);
+    } else {
+      nextHier = { ...settlementHierPctOverrides, [orderId]: parsed };
+      setSettlementHierPctOverrides(nextHier);
+    }
+
+    const updatedDetails = calculateUserSettlementDetails(
+      settlementModalData.user,
+      settlementModalData.notes,
+      settlementModalData.vales,
+      settlementModalData.penalties,
+      sueldoFijoCurrency,
+      bcvRateUsd,
+      penaltyChargeMethod,
+      nextOwn,
+      nextHier
+    );
+    setSettlementModalData(updatedDetails);
   };
 
   // --- D. FUNCIÓN AUXILIAR: IDENTIFICAR BENEFICIARIOS PENDIENTES (POR NOTA ESPECÍFICA EN hierarchy_settlement_backups) ---
@@ -2502,6 +2574,72 @@ export default function AdminModule() {
 
     return pendingNames;
   };
+  const deletePackingRecordsForOrderIds = async (orderIds = []) => {
+    const cleanIds = Array.from(new Set((orderIds || []).filter(Boolean)));
+    if (cleanIds.length === 0) return;
+    try {
+      const { data: packOrders } = await supabase
+        .from('packing_orders')
+        .select('id, packing_photos, dispatch_photos')
+        .in('order_id', cleanIds);
+
+      const packIds = (packOrders || []).map((p) => p.id);
+      const photoPaths = [];
+      for (const po of packOrders || []) {
+        const urls = [
+          ...(Array.isArray(po.packing_photos) ? po.packing_photos : []),
+          ...(Array.isArray(po.dispatch_photos) ? po.dispatch_photos : []),
+        ];
+        for (const url of urls) {
+          const marker = '/packing-photos/';
+          const idx = String(url || '').indexOf(marker);
+          if (idx !== -1) {
+            photoPaths.push(
+              decodeURIComponent(
+                String(url)
+                  .slice(idx + marker.length)
+                  .split('?')[0]
+              )
+            );
+          }
+        }
+      }
+      if (photoPaths.length > 0) {
+        await supabase.storage.from('packing-photos').remove(photoPaths);
+      }
+
+      await Promise.all([
+        supabase
+          .from('packing_revision_requests')
+          .delete()
+          .in('order_id', cleanIds),
+        supabase.from('packing_history').delete().in('order_id', cleanIds),
+        supabase
+          .from('packing_order_snapshots')
+          .delete()
+          .in('order_id', cleanIds),
+        supabase.from('packing_order_items').delete().in('order_id', cleanIds),
+      ]);
+
+      if (packIds.length > 0) {
+        await Promise.all([
+          supabase
+            .from('packing_order_items')
+            .delete()
+            .in('packing_order_id', packIds),
+          supabase
+            .from('packing_order_snapshots')
+            .delete()
+            .in('packing_order_id', packIds),
+        ]);
+      }
+
+      await supabase.from('packing_orders').delete().in('order_id', cleanIds);
+    } catch (packDelErr) {
+      console.warn('Aviso eliminando registros de embalaje:', packDelErr);
+    }
+  };
+
   // --- FUNCIÓN DE LIMPIEZA AUTOMÁTICA EN LOTE (BATCH: SIN BUCLES N+1) ---
   const cleanupFullyLiquidatedNotes = async (notesToCheck = []) => {
     if (cleanupRunningRef.current) return;
@@ -2592,6 +2730,7 @@ export default function AdminModule() {
 
       if (idsToDelete.length === 0) return;
 
+      await deletePackingRecordsForOrderIds(idsToDelete);
       await Promise.all([
         supabase.from('order_items').delete().in('order_id', idsToDelete),
         supabase.from('order_payments').delete().in('order_id', idsToDelete),
@@ -2662,6 +2801,14 @@ export default function AdminModule() {
           span.textContent = selectedText;
           sel.parentNode.replaceChild(span, sel);
         });
+        clonedNode
+          .querySelectorAll('input[data-settlement-pct="true"]')
+          .forEach((inp) => {
+            const span = document.createElement('span');
+            span.style.fontWeight = 'bold';
+            span.textContent = `${inp.value || 0}%`;
+            inp.parentNode.replaceChild(span, inp);
+          });
         const interactiveEls = clonedNode.querySelectorAll('button, input');
         interactiveEls.forEach((el) => el.remove());
         capturedHTMLContent = clonedNode.innerHTML;
@@ -2751,6 +2898,7 @@ export default function AdminModule() {
             await getPendingHierarchicalBeneficiaries(noteId);
 
           if (pendingBeneficiaries.length === 0) {
+            await deletePackingRecordsForOrderIds([noteId]);
             await supabase.from('order_items').delete().eq('order_id', noteId);
             await supabase
               .from('order_payments')
@@ -2810,6 +2958,9 @@ export default function AdminModule() {
         `Factura ${invCode} generada, respaldos creados y notas procesadas automáticamente.`
       );
       setSettlementModalData(null);
+      setSettlementOwnPctOverrides({});
+      setSettlementHierPctOverrides({});
+      setEditingSettlementPct(null);
 
       await fetchTabData();
       setQuincenaSubView('liquidar');
@@ -3434,7 +3585,8 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         }
       }
 
-      // 2. Barrido en Cascada de Dependencias
+      // 2. Barrido en Cascada de Dependencias (incluyendo Embalaje, Envío e Historial)
+      await deletePackingRecordsForOrderIds([note.id]);
       await supabase.from('order_items').delete().eq('order_id', note.id);
       await supabase.from('order_payments').delete().eq('order_id', note.id);
       await supabase
@@ -16023,7 +16175,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                         settlementModalData.penalties,
                         newCurr,
                         bcvRateUsd,
-                        penaltyChargeMethod
+                        penaltyChargeMethod,
+                        settlementOwnPctOverrides,
+                        settlementHierPctOverrides
                       );
                       setSettlementModalData(updatedDetails);
                     }}
@@ -16102,17 +16256,27 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                     </tr>
                   ) : (
                     settlementModalData.notes.map((n) => {
-                      const comm = calcOrderCommissionUSD(
-                        n,
-                        settlementModalData.user
-                      );
                       const cat = (n.category || 'bombillos').toLowerCase();
-                      const pctUsed =
+                      const defaultPct =
                         cat === 'fluidos'
                           ? Number(settlementModalData.user?.pct_fluidos ?? 2)
                           : Number(
                               settlementModalData.user?.pct_bombillos ?? 3
                             );
+                      const hasOwnOverride =
+                        Object.prototype.hasOwnProperty.call(
+                          settlementOwnPctOverrides,
+                          n.id
+                        );
+                      const pctUsed = hasOwnOverride
+                        ? Number(settlementOwnPctOverrides[n.id])
+                        : defaultPct;
+                      const comm = hasOwnOverride
+                        ? Number(n.final_price_usd || 0) * (pctUsed / 100)
+                        : calcOrderCommissionUSD(n, settlementModalData.user);
+                      const isEditingOwn =
+                        editingSettlementPct?.type === 'own' &&
+                        editingSettlementPct?.orderId === n.id;
                       return (
                         <tr
                           key={n.id}
@@ -16134,7 +16298,72 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                             {cat}
                           </td>
                           <td style={{ padding: '8px', textAlign: 'center' }}>
-                            {pctUsed}%
+                            {isEditingOwn ? (
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                data-settlement-pct="true"
+                                autoFocus
+                                value={editingSettlementPct.value}
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  setEditingSettlementPct({
+                                    type: 'own',
+                                    orderId: n.id,
+                                    value: v,
+                                  });
+                                  handleChangeSettlementNotePct('own', n.id, v);
+                                }}
+                                onBlur={() => setEditingSettlementPct(null)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    setEditingSettlementPct(null);
+                                  }
+                                }}
+                                style={{
+                                  width: '62px',
+                                  padding: '3px 5px',
+                                  textAlign: 'center',
+                                  borderRadius: '4px',
+                                  border: '1px solid #059669',
+                                  fontWeight: 'bold',
+                                  fontSize: '12px',
+                                }}
+                              />
+                            ) : (
+                              <span
+                                onClick={() =>
+                                  setEditingSettlementPct({
+                                    type: 'own',
+                                    orderId: n.id,
+                                    value: String(pctUsed),
+                                  })
+                                }
+                                title="Tocar para ajustar % de esta nota"
+                                style={{
+                                  cursor: 'pointer',
+                                  padding: '3px 8px',
+                                  borderRadius: '6px',
+                                  backgroundColor:
+                                    hasOwnOverride && pctUsed !== defaultPct
+                                      ? '#FEF3C7'
+                                      : '#F3F4F6',
+                                  color:
+                                    hasOwnOverride && pctUsed !== defaultPct
+                                      ? '#B45309'
+                                      : '#111827',
+                                  border:
+                                    hasOwnOverride && pctUsed !== defaultPct
+                                      ? '1px solid #F59E0B'
+                                      : '1px dashed #9CA3AF',
+                                  fontWeight: 'bold',
+                                  display: 'inline-block',
+                                }}
+                              >
+                                {pctUsed}%
+                              </span>
+                            )}
                           </td>
                           <td style={{ padding: '8px', textAlign: 'center' }}>
                             {n.payment_discount}%
@@ -16209,48 +16438,125 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                     </thead>
                     <tbody>
                       {settlementModalData.hierarchyData.evaluatedOrders.map(
-                        (item) => (
-                          <tr
-                            key={item.order.id}
-                            style={{ borderBottom: '1px solid #e5e7eb' }}
-                          >
-                            <td style={{ padding: '8px', fontWeight: 'bold' }}>
-                              #{item.order.transaction_number}
-                            </td>
-                            <td style={{ padding: '8px' }}>
-                              {item.order.seller?.full_name || 'Subordinado'}
-                            </td>
-                            <td style={{ padding: '8px' }}>
-                              {item.order.client?.name || 'Cliente'}
-                            </td>
-                            <td style={{ padding: '8px', textAlign: 'right' }}>
-                              ${Number(item.order.final_price_usd).toFixed(2)}
-                            </td>
-                            <td style={{ padding: '8px', textAlign: 'center' }}>
-                              {item.pctUsed}%
-                            </td>
-                            <td
-                              style={{
-                                padding: '8px',
-                                textAlign: 'center',
-                                fontWeight: 'bold',
-                                color: '#1e40af',
-                              }}
+                        (item) => {
+                          const isEditingHier =
+                            editingSettlementPct?.type === 'hier' &&
+                            editingSettlementPct?.orderId === item.order.id;
+                          return (
+                            <tr
+                              key={item.order.id}
+                              style={{ borderBottom: '1px solid #e5e7eb' }}
                             >
-                              {item.paymentDiscount}%
-                            </td>
-                            <td
-                              style={{
-                                padding: '8px',
-                                textAlign: 'right',
-                                fontWeight: 'bold',
-                                color: '#1d4ed8',
-                              }}
-                            >
-                              +${item.commissionUsd.toFixed(2)}
-                            </td>
-                          </tr>
-                        )
+                              <td
+                                style={{ padding: '8px', fontWeight: 'bold' }}
+                              >
+                                #{item.order.transaction_number}
+                              </td>
+                              <td style={{ padding: '8px' }}>
+                                {item.order.seller?.full_name || 'Subordinado'}
+                              </td>
+                              <td style={{ padding: '8px' }}>
+                                {item.order.client?.name || 'Cliente'}
+                              </td>
+                              <td
+                                style={{ padding: '8px', textAlign: 'right' }}
+                              >
+                                ${Number(item.order.final_price_usd).toFixed(2)}
+                              </td>
+                              <td
+                                style={{ padding: '8px', textAlign: 'center' }}
+                              >
+                                {isEditingHier ? (
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    data-settlement-pct="true"
+                                    autoFocus
+                                    value={editingSettlementPct.value}
+                                    onChange={(e) => {
+                                      const v = e.target.value;
+                                      setEditingSettlementPct({
+                                        type: 'hier',
+                                        orderId: item.order.id,
+                                        value: v,
+                                      });
+                                      handleChangeSettlementNotePct(
+                                        'hier',
+                                        item.order.id,
+                                        v
+                                      );
+                                    }}
+                                    onBlur={() => setEditingSettlementPct(null)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        setEditingSettlementPct(null);
+                                      }
+                                    }}
+                                    style={{
+                                      width: '62px',
+                                      padding: '3px 5px',
+                                      textAlign: 'center',
+                                      borderRadius: '4px',
+                                      border: '1px solid #1E40AF',
+                                      fontWeight: 'bold',
+                                      fontSize: '12px',
+                                    }}
+                                  />
+                                ) : (
+                                  <span
+                                    onClick={() =>
+                                      setEditingSettlementPct({
+                                        type: 'hier',
+                                        orderId: item.order.id,
+                                        value: String(item.pctUsed),
+                                      })
+                                    }
+                                    title="Tocar para ajustar % jerarquía de esta nota"
+                                    style={{
+                                      cursor: 'pointer',
+                                      padding: '3px 8px',
+                                      borderRadius: '6px',
+                                      backgroundColor: item.isManualOverride
+                                        ? '#FEF3C7'
+                                        : '#EFF6FF',
+                                      color: item.isManualOverride
+                                        ? '#B45309'
+                                        : '#1E40AF',
+                                      border: item.isManualOverride
+                                        ? '1px solid #F59E0B'
+                                        : '1px dashed #93C5FD',
+                                      fontWeight: 'bold',
+                                      display: 'inline-block',
+                                    }}
+                                  >
+                                    {item.pctUsed}%
+                                  </span>
+                                )}
+                              </td>
+                              <td
+                                style={{
+                                  padding: '8px',
+                                  textAlign: 'center',
+                                  fontWeight: 'bold',
+                                  color: '#1e40af',
+                                }}
+                              >
+                                {item.paymentDiscount}%
+                              </td>
+                              <td
+                                style={{
+                                  padding: '8px',
+                                  textAlign: 'right',
+                                  fontWeight: 'bold',
+                                  color: '#1d4ed8',
+                                }}
+                              >
+                                +${item.commissionUsd.toFixed(2)}
+                              </td>
+                            </tr>
+                          );
+                        }
                       )}
                     </tbody>
                   </table>

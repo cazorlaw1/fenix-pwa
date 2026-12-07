@@ -11,6 +11,7 @@ import {
   TrendingUp,
   BarChart3,
   ShoppingCart,
+  Truck,
   User,
   LogOut,
 } from 'lucide-react';
@@ -35,7 +36,14 @@ export default function MobileNavigation({ isOpen, onClose }) {
       to: '/dashboard',
       label: 'Dashboard',
       icon: LayoutDashboard,
-      roles: ['administrador', 'gerente', 'supervisor', 'vendedor', 'tecnico'],
+      roles: [
+        'administrador',
+        'gerente',
+        'supervisor',
+        'vendedor',
+        'stock',
+        'tecnico',
+      ],
     },
     {
       to: '/finanzas',
@@ -47,7 +55,14 @@ export default function MobileNavigation({ isOpen, onClose }) {
       to: '/inventario',
       label: 'Inventario',
       icon: Package,
-      roles: ['administrador', 'gerente', 'supervisor', 'vendedor', 'tecnico'],
+      roles: [
+        'administrador',
+        'gerente',
+        'supervisor',
+        'vendedor',
+        'stock',
+        'tecnico',
+      ],
     },
     {
       to: '/usuarios',
@@ -72,6 +87,19 @@ export default function MobileNavigation({ isOpen, onClose }) {
       label: 'Ventas',
       icon: ShoppingCart,
       roles: ['administrador', 'gerente', 'supervisor', 'vendedor', 'tecnico'],
+    },
+    {
+      to: '/embalaje',
+      label: 'Embalaje y Despacho',
+      icon: Truck,
+      roles: [
+        'administrador',
+        'gerente',
+        'supervisor',
+        'vendedor',
+        'stock',
+        'tecnico',
+      ],
     },
     {
       to: '/profile',

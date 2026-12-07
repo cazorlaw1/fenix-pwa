@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '../lib/supabase';
+import { useLoader } from '../context/LoaderContext';
 import JSZip from 'jszip';
 import {
   Package,
@@ -21,6 +22,7 @@ import {
   Save,
 } from 'lucide-react';
 export default function Inventory() {
+  const { showLoader, hideLoader } = useLoader();
   const [activeCategory, setActiveCategory] = useState('bombillos');
   const [activeMainTab, setActiveMainTab] = useState('inventory');
   const [products, setProducts] = useState([]);
@@ -66,6 +68,9 @@ export default function Inventory() {
   const [massChanges, setMassChanges] = useState({}); // { [productId]: { field: value } }
   const [massSaving, setMassSaving] = useState(false);
   const [massSearch, setMassSearch] = useState('');
+  const [massOnlyZeroStock, setMassOnlyZeroStock] = useState(false);
+  const [massMaxStock, setMassMaxStock] = useState('');
+  const [massExcludeZero, setMassExcludeZero] = useState(false);
   // NUEVOS ESTADOS PARA MODIFICACIÓN MASIVA (ELIMINACIÓN Y REGISTRO RÁPIDO)
   const [massDeleteIds, setMassDeleteIds] = useState(new Set());
   const [quickRegisterProducts, setQuickRegisterProducts] = useState([
@@ -105,8 +110,11 @@ export default function Inventory() {
   const canManage = userRole === 'administrador' || userRole === 'stock';
   // Verificar si el usuario puede ver N.E. (administrador o tecnico)
   const canViewNE = userRole === 'administrador' || userRole === 'tecnico';
-  // Verificar si el usuario puede ver la Modificación Masiva (administrador o tecnico)
-  const canMassModify = userRole === 'administrador' || userRole === 'tecnico';
+  // Verificar si el usuario puede ver la Modificación Masiva (administrador, tecnico o stock)
+  const canMassModify =
+    userRole === 'administrador' ||
+    userRole === 'tecnico' ||
+    userRole === 'stock';
   // Si no tiene permisos y está en la pestaña restringida, redirigir al inventario
   useEffect(() => {
     if (activeMainTab === 'import_export' && userRole !== null && !canManage) {
@@ -156,6 +164,7 @@ export default function Inventory() {
   }, [hasUnsavedChanges]);
   const fetchProducts = async () => {
     setLoading(true);
+    showLoader('Cargando inventario...');
     try {
       const { data, error } = await supabase
         .from('products')
@@ -169,10 +178,12 @@ export default function Inventory() {
       setErrorMsg('No se pudo cargar el inventario.');
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
   const fetchMassProducts = async () => {
     setLoading(true);
+    showLoader('Cargando inventario maestro...');
     try {
       const { data, error } = await supabase
         .from('products')
@@ -188,6 +199,7 @@ export default function Inventory() {
       setErrorMsg('No se pudo cargar el inventario maestro.');
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
   const handleMassFieldChange = (productId, field, value) => {
@@ -265,35 +277,39 @@ export default function Inventory() {
     }
 
     setMassSaving(true);
+    showLoader('Registrando productos...');
     setErrorMsg('');
     setSuccessMsg('');
 
     let successCount = 0;
     let failCount = 0;
 
-    for (const prod of validProducts) {
-      const insertData = {
-        code: prod.code,
-        description: prod.description,
-        category: prod.category,
-        price_usd: parseFloat(prod.price_usd) || 0,
-        stock_current: parseInt(prod.stock_current) || 0,
-        image_url: null,
-      };
-      if (prod.base_price !== undefined && prod.base_price !== '') {
-        insertData.base_price = parseFloat(prod.base_price) || 0;
-      }
+    try {
+      for (const prod of validProducts) {
+        const insertData = {
+          code: prod.code,
+          description: prod.description,
+          category: prod.category,
+          price_usd: parseFloat(prod.price_usd) || 0,
+          stock_current: parseInt(prod.stock_current) || 0,
+          image_url: null,
+        };
+        if (prod.base_price !== undefined && prod.base_price !== '') {
+          insertData.base_price = parseFloat(prod.base_price) || 0;
+        }
 
-      const { error } = await supabase.from('products').insert([insertData]);
-      if (error) {
-        console.error('Error al insertar producto rápido:', error);
-        failCount++;
-      } else {
-        successCount++;
+        const { error } = await supabase.from('products').insert([insertData]);
+        if (error) {
+          console.error('Error al insertar producto rápido:', error);
+          failCount++;
+        } else {
+          successCount++;
+        }
       }
+    } finally {
+      setMassSaving(false);
+      hideLoader();
     }
-
-    setMassSaving(false);
     if (successCount > 0) {
       setSuccessMsg(
         `Se registraron exitosamente ${successCount} productos.${
@@ -365,11 +381,20 @@ export default function Inventory() {
 
     // Validación previa para ELIMINACIÓN (Verificar N.E. activas)
     if (productIdsToDelete.length > 0) {
-      // Obtener todos los order_items asociados a estos productos
-      const { data: items, error: itemsError } = await supabase
-        .from('order_items')
-        .select('order_id, product_id')
-        .in('product_id', productIdsToDelete);
+      showLoader('Verificando notas de entrega...');
+      let items = null;
+      let itemsError = null;
+      try {
+        // Obtener todos los order_items asociados a estos productos
+        const res = await supabase
+          .from('order_items')
+          .select('order_id, product_id')
+          .in('product_id', productIdsToDelete);
+        items = res.data;
+        itemsError = res.error;
+      } finally {
+        hideLoader();
+      }
 
       if (itemsError) {
         setErrorMsg('Error al verificar notas de entrega antes de eliminar.');
@@ -404,67 +429,72 @@ export default function Inventory() {
     }
 
     setMassSaving(true);
+    showLoader('Guardando cambios masivos...');
     setErrorMsg('');
     setSuccessMsg('');
     let successCount = 0;
     let failCount = 0;
 
-    // 1. Ejecutar Eliminaciones
-    for (const id of productIdsToDelete) {
-      // Eliminar referencias en order_items primero (ya validamos que no tengan NE activas, pero por seguridad limpiamos huellas si existieran items huérfanos o cancelados)
-      // Nota: La validación anterior bloquea si HAY items. Si llegamos aquí, es seguro borrar.
-      await supabase.from('order_items').delete().eq('product_id', id);
+    try {
+      // 1. Ejecutar Eliminaciones
+      for (const id of productIdsToDelete) {
+        // Eliminar referencias en order_items primero (ya validamos que no tengan NE activas, pero por seguridad limpiamos huellas si existieran items huérfanos o cancelados)
+        // Nota: La validación anterior bloquea si HAY items. Si llegamos aquí, es seguro borrar.
+        await supabase.from('order_items').delete().eq('product_id', id);
 
-      // Eliminar imagen si existe
-      const prod = massProducts.find((p) => p.id === id);
-      if (prod && prod.image_url) {
-        try {
-          const urlParts = prod.image_url.split('/');
-          const fileName = urlParts[urlParts.length - 1];
-          if (fileName) {
-            await supabase.storage.from('products').remove([fileName]);
+        // Eliminar imagen si existe
+        const prod = massProducts.find((p) => p.id === id);
+        if (prod && prod.image_url) {
+          try {
+            const urlParts = prod.image_url.split('/');
+            const fileName = urlParts[urlParts.length - 1];
+            if (fileName) {
+              await supabase.storage.from('products').remove([fileName]);
+            }
+          } catch (imgErr) {
+            console.warn('No se pudo eliminar la imagen del storage:', imgErr);
           }
-        } catch (imgErr) {
-          console.warn('No se pudo eliminar la imagen del storage:', imgErr);
+        }
+
+        const { error } = await supabase.from('products').delete().eq('id', id);
+        if (error) {
+          console.error(`Error al eliminar producto ID ${id}:`, error);
+          failCount++;
+        } else {
+          successCount++;
         }
       }
 
-      const { error } = await supabase.from('products').delete().eq('id', id);
-      if (error) {
-        console.error(`Error al eliminar producto ID ${id}:`, error);
-        failCount++;
-      } else {
-        successCount++;
+      // 2. Ejecutar Actualizaciones
+      for (const id of productIdsToUpdate) {
+        const changes = massChanges[id];
+        const updatePayload = {
+          ...changes,
+          updated_at: new Date(),
+        };
+        if (updatePayload.price_usd !== undefined)
+          updatePayload.price_usd = parseFloat(updatePayload.price_usd);
+        if (updatePayload.base_price !== undefined)
+          updatePayload.base_price = parseFloat(updatePayload.base_price || 0);
+        if (updatePayload.stock_current !== undefined)
+          updatePayload.stock_current = parseInt(
+            updatePayload.stock_current || 0
+          );
+        const { error } = await supabase
+          .from('products')
+          .update(updatePayload)
+          .eq('id', id);
+        if (error) {
+          console.error(`Error al actualizar producto ID ${id}:`, error);
+          failCount++;
+        } else {
+          successCount++;
+        }
       }
+    } finally {
+      setMassSaving(false);
+      hideLoader();
     }
-
-    // 2. Ejecutar Actualizaciones
-    for (const id of productIdsToUpdate) {
-      const changes = massChanges[id];
-      const updatePayload = {
-        ...changes,
-        updated_at: new Date(),
-      };
-      if (updatePayload.price_usd !== undefined)
-        updatePayload.price_usd = parseFloat(updatePayload.price_usd);
-      if (updatePayload.base_price !== undefined)
-        updatePayload.base_price = parseFloat(updatePayload.base_price || 0);
-      if (updatePayload.stock_current !== undefined)
-        updatePayload.stock_current = parseInt(
-          updatePayload.stock_current || 0
-        );
-      const { error } = await supabase
-        .from('products')
-        .update(updatePayload)
-        .eq('id', id);
-      if (error) {
-        console.error(`Error al actualizar producto ID ${id}:`, error);
-        failCount++;
-      } else {
-        successCount++;
-      }
-    }
-    setMassSaving(false);
     if (successCount > 0) {
       setSuccessMsg(
         `Operación completada: ${successCount} productos procesados exitosamente.${
@@ -498,6 +528,9 @@ export default function Inventory() {
     e.preventDefault();
     setErrorMsg('');
     setSuccessMsg('');
+    showLoader(
+      editingProduct ? 'Actualizando producto...' : 'Registrando producto...'
+    );
     try {
       let imageUrl = editingProduct ? editingProduct.image_url : null;
       if (formImageFile) {
@@ -556,6 +589,8 @@ export default function Inventory() {
       setErrorMsg(
         err.message || 'Error al guardar el producto. Verifique los datos.'
       );
+    } finally {
+      hideLoader();
     }
   };
   const handleDeleteProduct = async (product) => {
@@ -569,6 +604,7 @@ export default function Inventory() {
     setErrorMsg('');
     setSuccessMsg('');
     setLoading(true);
+    showLoader('Eliminando producto...');
     try {
       if (product.image_url) {
         try {
@@ -606,11 +642,13 @@ export default function Inventory() {
       setErrorMsg(err.message || 'Error al eliminar el producto.');
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
   const handleQuickStockAdjustment = async (e) => {
     e.preventDefault();
     if (!adjustingStockProduct) return;
+    showLoader('Ajustando inventario...');
     try {
       let newStock = adjustingStockProduct.stock_current;
       const amount = parseInt(stockAdjustmentValue);
@@ -636,6 +674,8 @@ export default function Inventory() {
       }
     } catch (err) {
       setErrorMsg(err.message || 'Error al ajustar el stock.');
+    } finally {
+      hideLoader();
     }
   };
   const openEditModal = (product) => {
@@ -674,6 +714,7 @@ export default function Inventory() {
   const openNeModal = async (product) => {
     setNeModalProduct(product);
     setNeLoading(true);
+    showLoader('Cargando notas de entrega...');
     setNeList([]);
     try {
       const { data: items, error } = await supabase
@@ -696,6 +737,7 @@ export default function Inventory() {
       setErrorMsg('No se pudieron cargar las notas de entrega.');
     } finally {
       setNeLoading(false);
+      hideLoader();
     }
   };
   const filteredProducts = products.filter(
@@ -703,11 +745,29 @@ export default function Inventory() {
       p.code.toLowerCase().includes(searchQuery.toLowerCase()) ||
       p.description.toLowerCase().includes(searchQuery.toLowerCase())
   );
-  const filteredMassProducts = massProducts.filter(
-    (p) =>
+  const filteredMassProducts = massProducts.filter((p) => {
+    const matchesText =
       p.code.toLowerCase().includes(massSearch.toLowerCase()) ||
-      p.description.toLowerCase().includes(massSearch.toLowerCase())
-  );
+      p.description.toLowerCase().includes(massSearch.toLowerCase());
+    if (!matchesText) return false;
+
+    const currentStock = Number(p.stock_current ?? 0);
+    if (massOnlyZeroStock && currentStock !== 0) {
+      return false;
+    }
+
+    if (massMaxStock !== '' && !isNaN(Number(massMaxStock))) {
+      const maxVal = Number(massMaxStock);
+      if (currentStock > maxVal) {
+        return false;
+      }
+      if (massExcludeZero && currentStock === 0) {
+        return false;
+      }
+    }
+
+    return true;
+  });
   const bombillosMassProducts = filteredMassProducts.filter(
     (p) => p.category === 'bombillos'
   );
@@ -716,6 +776,11 @@ export default function Inventory() {
   );
   const exportToCSV = async (withImages) => {
     setExportProcessing(true);
+    showLoader(
+      withImages
+        ? 'Exportando inventario con imágenes...'
+        : 'Exportando inventario...'
+    );
     setErrorMsg('');
     setSuccessMsg('');
     try {
@@ -726,7 +791,6 @@ export default function Inventory() {
       if (error) throw error;
       if (!allProducts || allProducts.length === 0) {
         setErrorMsg('No hay productos para exportar.');
-        setExportProcessing(false);
         return;
       }
       const csvHeaders = [
@@ -804,10 +868,16 @@ export default function Inventory() {
       setErrorMsg(err.message || 'Error al exportar el inventario.');
     } finally {
       setExportProcessing(false);
+      hideLoader();
     }
   };
   const importFromCSV = async (csvContent, withImages, zipFile = null) => {
     setImportProcessing(true);
+    showLoader(
+      withImages
+        ? 'Importando inventario con imágenes...'
+        : 'Importando inventario...'
+    );
     setErrorMsg('');
     setSuccessMsg('');
     try {
@@ -927,6 +997,7 @@ export default function Inventory() {
       setErrorMsg(err.message || 'Error al importar el inventario.');
     } finally {
       setImportProcessing(false);
+      hideLoader();
     }
   };
   const handleImportFile = async (e) => {
@@ -935,6 +1006,7 @@ export default function Inventory() {
       setErrorMsg('Por favor seleccione un archivo.');
       return;
     }
+    showLoader('Procesando archivo...');
     try {
       if (importWithImages) {
         if (!importFile.name.toLowerCase().endsWith('.zip')) {
@@ -963,6 +1035,8 @@ export default function Inventory() {
     } catch (err) {
       console.error('Error al procesar archivo:', err);
       setErrorMsg(err.message || 'Error al procesar el archivo.');
+    } finally {
+      hideLoader();
     }
   };
   // Opciones del menú (Agregando "Modificación Masiva" para admin y tecnico)
@@ -2034,34 +2108,182 @@ export default function Inventory() {
             </div>
           </div>
 
-          {/* Barra de Búsqueda para Modificación Masiva */}
-          <div style={{ position: 'relative', marginBottom: '24px' }}>
-            <Search
+          {/* Barra de Búsqueda y Filtros para Modificación Masiva */}
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '12px',
+              alignItems: 'center',
+              marginBottom: '24px',
+            }}
+          >
+            <div style={{ position: 'relative', flex: '1 1 260px' }}>
+              <Search
+                style={{
+                  position: 'absolute',
+                  left: '12px',
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  color: '#9ca3af',
+                }}
+                size={20}
+              />
+              <input
+                type="text"
+                placeholder="Filtrar productos en modificación masiva..."
+                value={massSearch}
+                onChange={(e) => setMassSearch(e.target.value)}
+                style={{
+                  width: '100%',
+                  padding: '10px 12px 10px 40px',
+                  borderRadius: '8px',
+                  border: '1px solid #d1d5db',
+                  outline: 'none',
+                  fontSize: '14px',
+                  backgroundColor: '#ffffff',
+                  boxSizing: 'border-box',
+                }}
+              />
+            </div>
+
+            <label
               style={{
-                position: 'absolute',
-                left: '12px',
-                top: '50%',
-                transform: 'translateY(-50%)',
-                color: '#9ca3af',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '9px 14px',
+                borderRadius: '8px',
+                border: `1px solid ${
+                  massOnlyZeroStock ? '#dc2626' : '#d1d5db'
+                }`,
+                backgroundColor: massOnlyZeroStock ? '#fef2f2' : '#ffffff',
+                color: massOnlyZeroStock ? '#dc2626' : '#374151',
+                fontSize: '14px',
+                fontWeight: '500',
+                cursor: 'pointer',
+                userSelect: 'none',
               }}
-              size={20}
-            />
-            <input
-              type="text"
-              placeholder="Filtrar productos en modificación masiva..."
-              value={massSearch}
-              onChange={(e) => setMassSearch(e.target.value)}
+            >
+              <input
+                type="checkbox"
+                checked={massOnlyZeroStock}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setMassOnlyZeroStock(checked);
+                  if (checked) setMassExcludeZero(false);
+                }}
+                style={{
+                  width: '16px',
+                  height: '16px',
+                  accentColor: '#dc2626',
+                  cursor: 'pointer',
+                }}
+              />
+              Solo stock en 0
+            </label>
+
+            <div
               style={{
-                width: '100%',
-                padding: '10px 12px 10px 40px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '5px 12px',
                 borderRadius: '8px',
                 border: '1px solid #d1d5db',
-                outline: 'none',
-                fontSize: '14px',
                 backgroundColor: '#ffffff',
-                boxSizing: 'border-box',
               }}
-            />
+            >
+              <span
+                style={{
+                  fontSize: '14px',
+                  fontWeight: '500',
+                  color: '#374151',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                Stock &le;
+              </span>
+              <input
+                type="number"
+                min="0"
+                placeholder="Ej: 10"
+                value={massMaxStock}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setMassMaxStock(val);
+                  if (val === '') setMassExcludeZero(false);
+                }}
+                style={{
+                  width: '80px',
+                  padding: '5px 8px',
+                  borderRadius: '6px',
+                  border: '1px solid #e5e7eb',
+                  outline: 'none',
+                  fontSize: '14px',
+                  textAlign: 'center',
+                }}
+              />
+              {massMaxStock !== '' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMassMaxStock('');
+                    setMassExcludeZero(false);
+                  }}
+                  title="Limpiar filtro de stock"
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    padding: '2px',
+                    cursor: 'pointer',
+                    color: '#9ca3af',
+                    display: 'flex',
+                    alignItems: 'center',
+                  }}
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </div>
+
+            {massMaxStock !== '' && (
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  padding: '9px 14px',
+                  borderRadius: '8px',
+                  border: `1px solid ${
+                    massExcludeZero ? '#dc2626' : '#d1d5db'
+                  }`,
+                  backgroundColor: massExcludeZero ? '#fef2f2' : '#ffffff',
+                  color: massExcludeZero ? '#dc2626' : '#374151',
+                  fontSize: '14px',
+                  fontWeight: '500',
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={massExcludeZero}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setMassExcludeZero(checked);
+                    if (checked) setMassOnlyZeroStock(false);
+                  }}
+                  style={{
+                    width: '16px',
+                    height: '16px',
+                    accentColor: '#dc2626',
+                    cursor: 'pointer',
+                  }}
+                />
+                Excluir los que están en 0
+              </label>
+            )}
           </div>
           {loading ? (
             <div

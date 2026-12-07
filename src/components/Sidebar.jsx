@@ -76,6 +76,11 @@ export default function Sidebar() {
           </NavLink>
         )}
 
+        {/* 3.7 Embalaje y Despacho - Disponible para todos */}
+        <NavLink to="/embalaje" style={linkStyle}>
+          Embalaje y Despacho
+        </NavLink>
+
         <NavLink to="/profile" style={linkStyle}>
           Mi Perfil
         </NavLink>

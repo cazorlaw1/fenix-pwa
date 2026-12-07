@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from '../lib/supabase';
+import { useLoader } from '../context/LoaderContext';
 import {
   Search,
   TrendingUp,
@@ -53,6 +54,7 @@ const ESTADOS_VENEZUELA = [
 ];
 
 export default function Vendedores({ currentUser }) {
+  const { showLoader, hideLoader } = useLoader();
   // Inicialización de pestaña con prioridad: URL (?tab=...) > localStorage > predeterminada ('equipo')
   const [activeTab, setActiveTab] = useState(() => {
     if (typeof window !== 'undefined') {
@@ -216,7 +218,10 @@ export default function Vendedores({ currentUser }) {
   }, [activeTab, vendedores, selectedMonth, selectedCycle]);
 
   // Extraer el monto total facturado de las notas incluidas en una liquidación
-  const extractFacturadoFromSettlement = (settlement) => {
+  const extractFacturadoFromSettlement = (
+    settlement,
+    useFullAmount = false
+  ) => {
     let totalFacturadoLiq = 0;
     if (
       Array.isArray(settlement.breakdown_notes) &&
@@ -224,7 +229,15 @@ export default function Vendedores({ currentUser }) {
     ) {
       settlement.breakdown_notes.forEach((n) => {
         totalFacturadoLiq += Number(
-          n.final_price_usd || n.total || n.amount || 0
+          useFullAmount
+            ? n.total_base_usd ||
+                n.total_without_discount ||
+                n.subtotal ||
+                n.final_price_usd ||
+                n.total ||
+                n.amount ||
+                0
+            : n.final_price_usd || n.total || n.amount || 0
         );
       });
       if (totalFacturadoLiq > 0) return totalFacturadoLiq;
@@ -245,7 +258,19 @@ export default function Vendedores({ currentUser }) {
           const headers = Array.from(table.querySelectorAll('th')).map((th) =>
             th.textContent.trim().toLowerCase()
           );
-          const finalIdx = headers.findIndex((h) => h.includes('final'));
+          let finalIdx = -1;
+          if (useFullAmount) {
+            finalIdx = headers.findIndex(
+              (h) =>
+                h.includes('sin desc') ||
+                h.includes('base') ||
+                h.includes('full') ||
+                h.includes('bruto')
+            );
+          }
+          if (finalIdx === -1) {
+            finalIdx = headers.findIndex((h) => h.includes('final'));
+          }
           if (finalIdx !== -1) {
             const rows = table.querySelectorAll('tbody tr');
             rows.forEach((tr) => {
@@ -367,6 +392,8 @@ export default function Vendedores({ currentUser }) {
         return row.city || '';
       case 'sales_goal_usd':
         return Number(row.sales_goal_usd) || 0;
+      case 'metaFacturado':
+        return row.metaFacturado || 0;
       case 'facturado':
         return row.facturado || 0;
       case 'porcentajeCumplimiento':
@@ -769,7 +796,7 @@ export default function Vendedores({ currentUser }) {
   }, [vendedores]);
 
   // Construcción de estadísticas mensuales usando la misma lógica que Historial de Equipo
-  const computeMonthlyBillingHistory = (sellerIds) => {
+  const computeMonthlyBillingHistory = (sellerIds, useFullAmount = false) => {
     const idSet = new Set(sellerIds.map((id) => String(id).trim()));
     const monthTotals = {};
 
@@ -786,7 +813,11 @@ export default function Vendedores({ currentUser }) {
           count: 0,
         };
       }
-      const price = Number(o.final_price_usd || 0);
+      const price = Number(
+        useFullAmount
+          ? o.total_base_usd ?? o.final_price_usd ?? 0
+          : o.final_price_usd || 0
+      );
       monthTotals[ym].notas += price;
       monthTotals[ym].total += price;
       monthTotals[ym].count += 1;
@@ -810,7 +841,7 @@ export default function Vendedores({ currentUser }) {
           count: 0,
         };
       }
-      const liqFacturado = extractFacturadoFromSettlement(s);
+      const liqFacturado = extractFacturadoFromSettlement(s, useFullAmount);
       monthTotals[ym].liquidado += liqFacturado;
       monthTotals[ym].total += liqFacturado;
     });
@@ -838,22 +869,23 @@ export default function Vendedores({ currentUser }) {
   };
 
   const openSellerStatsModal = (seller) => {
-    const monthlyData = computeMonthlyBillingHistory([seller.id]);
+    const monthlyData = computeMonthlyBillingHistory([seller.id], true);
     setStatsModal({
       open: true,
       type: 'seller',
       title: `Estadística Mensual — ${seller.full_name || 'Vendedor'}`,
       subtitle: `Zona: ${
         seller.city || 'N/A'
-      } • Facturado histórico por mes según N.E.`,
+      } • Monto full (sin descuentos) histórico por mes según N.E.`,
       data: monthlyData,
       goalUsd: Number(seller.sales_goal_usd) || 0,
     });
   };
 
   const fetchVendedoresData = async () => {
+    setLoading(true);
+    showLoader('Cargando equipo de ventas...');
     try {
-      setLoading(true);
       const { data: allProfiles, error: profilesError } = await supabase
         .from('profiles')
         .select('*')
@@ -992,9 +1024,13 @@ export default function Vendedores({ currentUser }) {
           let bombillosBruto = 0;
           let fluidosBruto = 0;
 
+          let facturadoNotasMesFull = 0;
           monthlyOrders.forEach((o) => {
             const price = Number(o.final_price_usd || 0);
             facturadoNotasMes += price;
+            facturadoNotasMesFull += Number(
+              o.total_base_usd ?? o.final_price_usd ?? 0
+            );
           });
 
           // ===== "POR COBRAR" Y RESUMEN DE COMISIONES (Todas las notas cerradas hasta el momento, sin filtro de mes) =====
@@ -1039,8 +1075,13 @@ export default function Vendedores({ currentUser }) {
           });
 
           let facturadoLiquidadoMes = 0;
+          let facturadoLiquidadoMesFull = 0;
           userSettlementsMes.forEach((s) => {
             facturadoLiquidadoMes += extractFacturadoFromSettlement(s);
+            facturadoLiquidadoMesFull += extractFacturadoFromSettlement(
+              s,
+              true
+            );
           });
 
           let facturadoLiquidadoCiclo = 0;
@@ -1054,6 +1095,8 @@ export default function Vendedores({ currentUser }) {
           });
 
           const facturado = facturadoNotasMes + facturadoLiquidadoMes;
+          const metaFacturado =
+            facturadoNotasMesFull + facturadoLiquidadoMesFull;
           const displayFacturado =
             facturadoNotasCiclo + facturadoLiquidadoCiclo;
 
@@ -1068,7 +1111,7 @@ export default function Vendedores({ currentUser }) {
 
           const salesGoal = Number(profile.sales_goal_usd || 0);
           const porcentajeCumplimiento =
-            salesGoal > 0 ? Math.round((facturado / salesGoal) * 100) : 0;
+            salesGoal > 0 ? Math.round((metaFacturado / salesGoal) * 100) : 0;
 
           return {
             ...profile,
@@ -1094,6 +1137,7 @@ export default function Vendedores({ currentUser }) {
             fluidosCount,
             bombillosBruto,
             fluidosBruto,
+            metaFacturado,
             porcentajeCumplimiento,
             hasRule: true,
           };
@@ -1105,12 +1149,14 @@ export default function Vendedores({ currentUser }) {
       console.error('Error cargando vendedores:', err.message);
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
   const fetchTeamSettlements = async () => {
+    setLoadingSettlements(true);
+    showLoader('Cargando liquidaciones...');
     try {
-      setLoadingSettlements(true);
       const sellerIds = vendedores.map((v) => v.id);
       if (sellerIds.length === 0) {
         setTeamSettlements([]);
@@ -1156,10 +1202,12 @@ export default function Vendedores({ currentUser }) {
       setTeamSettlements([]);
     } finally {
       setLoadingSettlements(false);
+      hideLoader();
     }
   };
 
   const fetchTeamVisits = async () => {
+    showLoader('Cargando visitas del equipo...');
     try {
       const sellerIds = vendedores.map((v) => v.id);
       if (sellerIds.length === 0) {
@@ -1188,6 +1236,8 @@ export default function Vendedores({ currentUser }) {
       setTeamPotentials(potentials || []);
     } catch (err) {
       console.error('Error cargando visitas del equipo:', err.message);
+    } finally {
+      hideLoader();
     }
   };
 
@@ -1200,8 +1250,9 @@ export default function Vendedores({ currentUser }) {
   };
 
   const handleSaveSeller = async (vendedor) => {
+    setSavingId(vendedor.id);
+    showLoader('Guardando meta...');
     try {
-      setSavingId(vendedor.id);
       const { error } = await supabase
         .from('profiles')
         .update({ sales_goal_usd: parseFloat(vendedor.sales_goal_usd) || 0 })
@@ -1214,6 +1265,7 @@ export default function Vendedores({ currentUser }) {
       alert(`Error: ${err.message}`);
     } finally {
       setSavingId(null);
+      hideLoader();
     }
   };
 
@@ -1225,6 +1277,7 @@ export default function Vendedores({ currentUser }) {
 
   const saveAssignmentChange = async (clientId) => {
     setSavingAssignment(true);
+    showLoader('Actualizando asignación...');
     try {
       const { error } = await supabase
         .from('clients')
@@ -1239,6 +1292,7 @@ export default function Vendedores({ currentUser }) {
       alert('Error actualizando asignación: ' + err.message);
     } finally {
       setSavingAssignment(false);
+      hideLoader();
     }
   };
 
@@ -1250,6 +1304,7 @@ export default function Vendedores({ currentUser }) {
 
   const saveSellerZoneChange = async (sellerId) => {
     setSavingSellerZone(true);
+    showLoader('Actualizando zona...');
     try {
       const { error } = await supabase
         .from('profiles')
@@ -1264,6 +1319,7 @@ export default function Vendedores({ currentUser }) {
       alert('Error actualizando zona: ' + err.message);
     } finally {
       setSavingSellerZone(false);
+      hideLoader();
     }
   };
 
@@ -1284,8 +1340,9 @@ export default function Vendedores({ currentUser }) {
 
   // "Ver Notas" carga TODAS las notas históricas del vendedor sin ningún tipo de filtro de mes/ciclo
   const openDetailedHistoryPanel = async (seller) => {
+    setLoading(true);
+    showLoader('Cargando historial de notas...');
     try {
-      setLoading(true);
       setDetailedSearchTerm('');
       setIsAgingOpen(false);
       setCriticalAgingView(false);
@@ -1312,12 +1369,14 @@ export default function Vendedores({ currentUser }) {
       alert('Error cargando historial detallado: ' + err.message);
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
   const openViewNeModal = async (order) => {
+    setLoading(true);
+    showLoader('Cargando detalle de N.E...');
     try {
-      setLoading(true);
       const { data: items, error } = await supabase
         .from('order_items')
         .select('*, products(code, description)')
@@ -1334,6 +1393,7 @@ export default function Vendedores({ currentUser }) {
       alert('Error cargando detalles de la N.E.');
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -4010,8 +4070,8 @@ export default function Vendedores({ currentUser }) {
                       color: '#4b5563',
                     }}
                   >
-                    Comparativa directa entre la meta asignada y el monto total
-                    facturado en el mes calendario.
+                    Comparativa directa entre la meta asignada y el monto full
+                    (sin descuentos) de las notas en el mes calendario.
                   </p>
                 </div>
 
@@ -4023,7 +4083,7 @@ export default function Vendedores({ currentUser }) {
                     { key: 'full_name', label: 'Vendedor' },
                     { key: 'city', label: 'Zona' },
                     { key: 'sales_goal_usd', label: 'Meta Asignada ($)' },
-                    { key: 'facturado', label: 'Facturado Mes ($)' },
+                    { key: 'metaFacturado', label: 'Monto Full Mes ($)' },
                     { key: 'porcentajeCumplimiento', label: '% Cumplimiento' },
                   ]}
                 />
@@ -4067,8 +4127,8 @@ export default function Vendedores({ currentUser }) {
                         onSort={handleSort}
                       />
                       <SortableHeader
-                        label="Facturado Mes ($)"
-                        sortKey="facturado"
+                        label="Monto Full Mes ($)"
+                        sortKey="metaFacturado"
                         tabla="metas"
                         sortConfig={sortConfig.metas}
                         onSort={handleSort}
@@ -4178,7 +4238,7 @@ export default function Vendedores({ currentUser }) {
                             }}
                           >
                             $
-                            {(v.facturado || 0).toLocaleString('en-US', {
+                            {(v.metaFacturado || 0).toLocaleString('en-US', {
                               minimumFractionDigits: 2,
                               maximumFractionDigits: 2,
                             })}
@@ -4359,7 +4419,7 @@ export default function Vendedores({ currentUser }) {
                                     fontWeight: '600',
                                   }}
                                 >
-                                  Facturado Mes ($):
+                                  Monto Full Mes ($):
                                 </span>
                                 <span
                                   style={{
@@ -4368,10 +4428,13 @@ export default function Vendedores({ currentUser }) {
                                   }}
                                 >
                                   $
-                                  {(v.facturado || 0).toLocaleString('en-US', {
-                                    minimumFractionDigits: 2,
-                                    maximumFractionDigits: 2,
-                                  })}
+                                  {(v.metaFacturado || 0).toLocaleString(
+                                    'en-US',
+                                    {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    }
+                                  )}
                                 </span>
                               </div>
                               <div

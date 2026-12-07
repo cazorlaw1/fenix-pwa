@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
+import { useLoader } from '../context/LoaderContext';
 import {
   DollarSign,
   TrendingUp,
@@ -44,6 +45,7 @@ import {
 
 export default function FinancialReports() {
   const { profile } = useAuth();
+  const { showLoader, hideLoader } = useLoader();
   const [activeTab, setActiveTab] = useState('history');
   const [loading, setLoading] = useState(true);
 
@@ -126,6 +128,7 @@ export default function FinancialReports() {
 
   const fetchData = async () => {
     setLoading(true);
+    showLoader('Cargando libro contable...');
     try {
       let query = supabase.from('financial_records').select('*');
       if (dateRange.start && dateRange.end) {
@@ -262,6 +265,7 @@ export default function FinancialReports() {
       console.error('Error cargando finanzas:', err);
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
@@ -1028,6 +1032,7 @@ export default function FinancialReports() {
   const handleAddExpense = async (e) => {
     e.preventDefault();
     if (!newExpense.amount || !newExpense.description) return;
+    showLoader('Guardando gasto...');
     try {
       const { error } = await supabase.from('company_expenses').insert([
         {
@@ -1052,12 +1057,15 @@ export default function FinancialReports() {
       fetchData();
     } catch (err) {
       alert('Error guardando gasto: ' + err.message);
+    } finally {
+      hideLoader();
     }
   };
 
   const handleDeleteExpense = async (id) => {
     if (!window.confirm('¿Está seguro de eliminar este egreso del historial?'))
       return;
+    showLoader('Eliminando egreso...');
     try {
       const { error } = await supabase
         .from('company_expenses')
@@ -1067,6 +1075,8 @@ export default function FinancialReports() {
       fetchData();
     } catch (err) {
       alert('Error eliminando egreso: ' + err.message);
+    } finally {
+      hideLoader();
     }
   };
 
@@ -1077,6 +1087,7 @@ export default function FinancialReports() {
       )
     )
       return;
+    showLoader('Eliminando registro...');
     try {
       const { error } = await supabase
         .from('financial_records')
@@ -1086,6 +1097,8 @@ export default function FinancialReports() {
       fetchData();
     } catch (err) {
       alert('Error eliminando registro: ' + err.message);
+    } finally {
+      hideLoader();
     }
   };
 
@@ -1848,6 +1861,7 @@ const HistoryMainView = ({
   setSearchHistory,
   handleDeleteRecord,
 }) => {
+  const { showLoader, hideLoader } = useLoader();
   const [subView, setSubView] = useState('triggers');
   const [closedMonthsList, setClosedMonthsList] = useState([]);
   const [selectedMonthDetail, setSelectedMonthDetail] = useState(null);
@@ -1865,6 +1879,7 @@ const HistoryMainView = ({
   }, [subView]);
 
   const fetchClosedMonths = async () => {
+    showLoader('Cargando meses cerrados...');
     try {
       const { data, error } = await supabase
         .from('closed_months_history')
@@ -1875,6 +1890,8 @@ const HistoryMainView = ({
       }
     } catch (err) {
       console.error('Error cargando meses cerrados:', err);
+    } finally {
+      hideLoader();
     }
   };
 
@@ -1886,6 +1903,7 @@ const HistoryMainView = ({
       )
     )
       return;
+    showLoader('Eliminando mes cerrado...');
     try {
       const { error } = await supabase
         .from('closed_months_history')
@@ -1896,6 +1914,8 @@ const HistoryMainView = ({
       if (selectedMonthDetail?.id === id) setSelectedMonthDetail(null);
     } catch (err) {
       alert('Error eliminando mes cerrado: ' + err.message);
+    } finally {
+      hideLoader();
     }
   };
 
@@ -1903,6 +1923,7 @@ const HistoryMainView = ({
     setModalRecordInfo(rec);
     setModalOpen(true);
     setModalLoading(true);
+    showLoader('Cargando productos de la nota...');
     try {
       const { data, error } = await supabase
         .from('financial_record_items')
@@ -1916,6 +1937,7 @@ const HistoryMainView = ({
       setModalItems([]);
     } finally {
       setModalLoading(false);
+      hideLoader();
     }
   };
 
@@ -3245,6 +3267,7 @@ const LedgerView = ({
   kpiBilled,
   onRefresh,
 }) => {
+  const { showLoader, hideLoader } = useLoader();
   const now = new Date();
   const [selectedMonth, setSelectedMonth] = useState(now.getMonth() + 1);
   const [selectedYear, setSelectedYear] = useState(now.getFullYear());
@@ -3389,6 +3412,7 @@ const LedgerView = ({
     )
       return;
     setClosingMonthLoading(true);
+    showLoader('Ejecutando cierre mensual...');
     try {
       const { error } = await supabase.rpc('close_financial_month', {
         target_year: selectedYear,
@@ -3404,6 +3428,7 @@ const LedgerView = ({
       alert('Error ejecutando el cierre mensual: ' + err.message);
     } finally {
       setClosingMonthLoading(false);
+      hideLoader();
     }
   };
 
@@ -5693,6 +5718,7 @@ const RankingsClientsSection = ({ records, formatMoney }) => {
 };
 
 const RankingsProductsSection = ({ formatMoney }) => {
+  const { showLoader, hideLoader } = useLoader();
   const [topProducts, setTopProducts] = useState([]);
   const [loadingProds, setLoadingProds] = useState(true);
   const [sortCol, setSortCol] = useState('total');
@@ -5704,6 +5730,7 @@ const RankingsProductsSection = ({ formatMoney }) => {
   }, []);
 
   const fetchTopProducts = async () => {
+    showLoader('Cargando ranking de productos...');
     try {
       const prodMap = {};
 
@@ -5755,6 +5782,7 @@ const RankingsProductsSection = ({ formatMoney }) => {
       console.error('Error cargando top productos:', err);
     } finally {
       setLoadingProds(false);
+      hideLoader();
     }
   };
 

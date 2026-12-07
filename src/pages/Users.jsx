@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { supabase } from '../lib/supabase';
+import { useLoader } from '../context/LoaderContext';
 import {
   Eye,
   X,
@@ -320,6 +321,7 @@ const VENEZUELA_ESTADOS_CIUDADES = {
 };
 
 export default function Users() {
+  const { showLoader, hideLoader } = useLoader();
   const getInitialTab = () => {
     if (typeof window !== 'undefined') {
       const urlParams = new URLSearchParams(window.location.search);
@@ -444,6 +446,7 @@ export default function Users() {
 
   const fetchUsersAndAssignments = async () => {
     setLoading(true);
+    showLoader('Cargando usuarios...');
     try {
       const { data: usersData, error: usersError } = await supabase
         .from('profiles')
@@ -482,11 +485,13 @@ export default function Users() {
       console.error('Error cargando usuarios/asignaciones:', err);
     } finally {
       setLoading(false);
+      hideLoader();
     }
   };
 
   const fetchAllClients = async () => {
     setLoadingClients(true);
+    showLoader('Cargando clientes...');
     try {
       const { data, error } = await supabase
         .from('clients')
@@ -501,10 +506,12 @@ export default function Users() {
       console.error('Error cargando clientes:', err.message);
     } finally {
       setLoadingClients(false);
+      hideLoader();
     }
   };
 
   const loadParentAssignmentConfig = async (parentUser) => {
+    showLoader('Cargando configuración...');
     try {
       const { data } = await supabase
         .from('hierarchy_config')
@@ -544,6 +551,8 @@ export default function Users() {
       });
     } catch (err) {
       console.error('Error cargando config de estructura:', err);
+    } finally {
+      hideLoader();
     }
   };
 
@@ -555,6 +564,7 @@ export default function Users() {
   const handleSaveStructureConfiguration = async () => {
     if (!selectedParentUser) return;
     setSavingStructure(true);
+    showLoader('Guardando estructura...');
     try {
       const { error: cfgErr } = await supabase.from('hierarchy_config').upsert(
         {
@@ -616,6 +626,7 @@ export default function Users() {
       alert('Error guardando estructura: ' + err.message);
     } finally {
       setSavingStructure(false);
+      hideLoader();
     }
   };
 
@@ -650,6 +661,7 @@ export default function Users() {
       updateData.pct_bombillos = 0;
       updateData.pct_fluidos = 0;
     }
+    showLoader('Actualizando usuario...');
     try {
       const { error } = await supabase
         .from('profiles')
@@ -661,6 +673,8 @@ export default function Users() {
       fetchUsersAndAssignments();
     } catch (err) {
       alert('Error actualizando usuario: ' + err.message);
+    } finally {
+      hideLoader();
     }
   };
 
@@ -697,6 +711,7 @@ export default function Users() {
       alert('El archivo supera el tamaño máximo de 5MB.');
       return;
     }
+    showLoader('Subiendo archivo...');
     try {
       const fileExt = file.name.split('.').pop();
       const fileName = `${Date.now()}-${Math.random()
@@ -713,11 +728,14 @@ export default function Users() {
       setProfileFormData((prev) => ({ ...prev, [field]: newUrl }));
     } catch (err) {
       alert('Error subiendo archivo: ' + err.message);
+    } finally {
+      hideLoader();
     }
   };
 
   const saveProfileChanges = async (userId) => {
     setSavingProfile(true);
+    showLoader('Guardando perfil...');
     try {
       const { _old_avatar_url, _old_ci_url, ...updates } = profileFormData;
       if (_old_avatar_url && _old_avatar_url !== updates.avatar_url) {
@@ -740,6 +758,7 @@ export default function Users() {
       alert('Error guardando perfil: ' + err.message);
     } finally {
       setSavingProfile(false);
+      hideLoader();
     }
   };
 
@@ -818,6 +837,7 @@ export default function Users() {
     }
 
     setCreatingClient(true);
+    showLoader('Creando cliente...');
     try {
       // Subir archivos primero
       const ciUrl = newCiFile
@@ -868,6 +888,7 @@ export default function Users() {
       alert('Error creando cliente: ' + err.message);
     } finally {
       setCreatingClient(false);
+      hideLoader();
     }
   };
 
@@ -878,6 +899,7 @@ export default function Users() {
 
   const saveAssignmentChange = async (clientId) => {
     setSavingAssignment(true);
+    showLoader('Actualizando asignación...');
     try {
       const { error } = await supabase
         .from('clients')
@@ -892,6 +914,7 @@ export default function Users() {
       alert('Error actualizando asignación: ' + err.message);
     } finally {
       setSavingAssignment(false);
+      hideLoader();
     }
   };
 
@@ -908,6 +931,7 @@ export default function Users() {
         `¿Estás seguro de que deseas eliminar al cliente "${client.name}"? Esta acción no se puede deshacer.`
       )
     ) {
+      showLoader('Eliminando cliente...');
       try {
         const { error } = await supabase
           .from('clients')
@@ -918,6 +942,8 @@ export default function Users() {
         fetchAllClients();
       } catch (err) {
         alert('Error eliminando cliente: ' + err.message);
+      } finally {
+        hideLoader();
       }
     }
   };
@@ -973,6 +999,7 @@ export default function Users() {
     }
 
     setUploadingClientFile(true);
+    showLoader('Subiendo documento...');
     try {
       const fileExt = file.name.split('.').pop();
       const fileName = `${Date.now()}-${Math.random()
@@ -995,6 +1022,7 @@ export default function Users() {
       alert('Error subiendo archivo: ' + err.message);
     } finally {
       setUploadingClientFile(false);
+      hideLoader();
     }
   };
 
@@ -1056,6 +1084,7 @@ export default function Users() {
     }
 
     setSavingClient(true);
+    showLoader('Guardando cliente...');
     try {
       const { _old_ci_photo, _old_rif_photo, _old_additional_doc, ...updates } =
         clientEditModal.formData;
@@ -1086,6 +1115,7 @@ export default function Users() {
       alert('Error guardando cliente: ' + err.message);
     } finally {
       setSavingClient(false);
+      hideLoader();
     }
   };
 
@@ -3143,7 +3173,7 @@ export default function Users() {
             </h3>
             <input
               type="text"
-              placeholder="Buscar cliente, CI, RIF o asignado..."
+              placeholder="Buscar por cliente, CI, RIF o vendedor asignado..."
               value={clientSearch}
               onChange={(e) => setClientSearch(e.target.value)}
               style={{
@@ -3830,14 +3860,28 @@ export default function Users() {
                 <tbody>
                   {clientsList
                     .filter((c) => {
-                      const q = clientSearch.toLowerCase();
-                      const assignedName = (
-                        c.profiles?.full_name || 'Sin Asignar'
-                      ).toLowerCase();
+                      const normalizeText = (str) =>
+                        (str || '')
+                          .toString()
+                          .normalize('NFD')
+                          .replace(/[\u0300-\u036f]/g, '')
+                          .toLowerCase();
+                      const q = normalizeText(clientSearch.trim());
+                      if (!q) return true;
+                      const sellerFromList = c.assigned_seller_id
+                        ? allUsers.find((u) => u.id === c.assigned_seller_id)
+                        : null;
+                      const assignedName = normalizeText(
+                        c.profiles?.full_name ||
+                          sellerFromList?.full_name ||
+                          c.profiles?.email ||
+                          sellerFromList?.email ||
+                          'Sin Asignar'
+                      );
                       return (
-                        c.name?.toLowerCase().includes(q) ||
-                        c.ci_number?.toLowerCase().includes(q) ||
-                        c.rif_number?.toLowerCase().includes(q) ||
+                        normalizeText(c.name).includes(q) ||
+                        normalizeText(c.ci_number).includes(q) ||
+                        normalizeText(c.rif_number).includes(q) ||
                         assignedName.includes(q)
                       );
                     })
