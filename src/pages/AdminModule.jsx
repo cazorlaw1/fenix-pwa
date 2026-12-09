@@ -1793,6 +1793,96 @@ export default function AdminModule() {
     }
   };
 
+  const syncNotesTotalsFromItems = async (notes = []) => {
+    const dbUpdates = [];
+
+    const syncedNotes = notes.map((note) => {
+      const items = note.order_items || [];
+      if (items.length === 0) return note;
+
+      const totalBase = items.reduce(
+        (acc, item) =>
+          acc + Number(item.unit_price_usd || 0) * Number(item.quantity || 0),
+        0
+      );
+      const subtotalConDesc = items.reduce((acc, item) => {
+        const lineTotal =
+          item.total_line_usd !== undefined && item.total_line_usd !== null
+            ? Number(item.total_line_usd)
+            : Number(item.quantity || 0) *
+              Number(item.discounted_unit_price_usd || 0);
+        return acc + lineTotal;
+      }, 0);
+      const discountAmount = Math.max(0, totalBase - subtotalConDesc);
+      const specialDisc = Number(note.special_discount_usd || 0);
+      const expectedFinal = Number(
+        Math.max(0, subtotalConDesc - specialDisc).toFixed(2)
+      );
+
+      const totalPaid = Number(note.total_paid_usd || 0);
+      const rawBalance = expectedFinal - totalPaid;
+      const expectedBalance =
+        rawBalance <= 0.01 ? 0 : Number(rawBalance.toFixed(2));
+      const expectedPaymentStatus =
+        expectedBalance === 0
+          ? 'cerrada'
+          : totalPaid > 0
+          ? 'abonada'
+          : 'pendiente';
+
+      const currentFinal = Number(Number(note.final_price_usd || 0).toFixed(2));
+      const currentBalance = Number(
+        Number(note.balance_due_usd || 0).toFixed(2)
+      );
+
+      if (
+        Math.abs(expectedFinal - currentFinal) > 0.01 ||
+        Math.abs(expectedBalance - currentBalance) > 0.01
+      ) {
+        const closedAtValue =
+          expectedBalance === 0
+            ? note.closed_at || new Date().toISOString()
+            : null;
+
+        dbUpdates.push(
+          supabase
+            .from('sales_orders')
+            .update({
+              total_base_usd: totalBase,
+              discount_amount_usd: discountAmount,
+              final_price_usd: expectedFinal,
+              balance_due_usd: expectedBalance,
+              payment_status: expectedPaymentStatus,
+              closed_at: closedAtValue,
+            })
+            .eq('id', note.id)
+        );
+
+        return {
+          ...note,
+          total_base_usd: totalBase,
+          discount_amount_usd: discountAmount,
+          final_price_usd: expectedFinal,
+          balance_due_usd: expectedBalance,
+          payment_status: expectedPaymentStatus,
+          closed_at: closedAtValue,
+        };
+      }
+
+      return note;
+    });
+
+    if (dbUpdates.length > 0) {
+      try {
+        await Promise.all(dbUpdates);
+      } catch (syncErr) {
+        console.warn('Error sincronizando totales de notas:', syncErr);
+      }
+    }
+
+    return syncedNotes;
+  };
+
   const fetchTabData = async () => {
     setLoading(true);
     setErrorMsg('');
@@ -1823,26 +1913,28 @@ export default function AdminModule() {
         const { data, error } = await supabase
           .from('sales_orders')
           .select(
-            '*, seller:seller_id(id, full_name, email, pct_bombillos, pct_fluidos, sueldo_fijo_usd), client:client_id(name)'
+            '*, seller:seller_id(id, full_name, email, pct_bombillos, pct_fluidos, sueldo_fijo_usd), client:client_id(name), order_items(quantity, unit_price_usd, discounted_unit_price_usd, total_line_usd)'
           )
           .in('status', ['pendiente', 'rechazada'])
           .order('created_at', { ascending: false });
         if (error) throw error;
-        setPendingNotes(data || []);
+        const syncedPending = await syncNotesTotalsFromItems(data || []);
+        setPendingNotes(syncedPending);
       } else if (activeTab === 'cobranza') {
         const { data, error } = await supabase
           .from('sales_orders')
           .select(
-            '*, seller:seller_id(id, full_name, email, pct_bombillos, pct_fluidos, sueldo_fijo_usd), client:client_id(id, name, credit_balance_usd)'
+            '*, seller:seller_id(id, full_name, email, pct_bombillos, pct_fluidos, sueldo_fijo_usd), client:client_id(id, name, credit_balance_usd), order_items(quantity, unit_price_usd, discounted_unit_price_usd, total_line_usd)'
           )
           .in('payment_status', ['pendiente', 'abonada', 'cerrada'])
           .neq('status', 'pendiente')
-          .neq('status', 'rechazada') // <--- AÑADIR ESTA LÍNEA AQUÍ
+          .neq('status', 'rechazada')
           .order('created_at', { ascending: false });
         if (error) throw error;
-        setCobranzaNotes(data || []);
-        if (data && data.length > 0) {
-          await checkAndNotifyAgingNotes(data);
+        const syncedCobranza = await syncNotesTotalsFromItems(data || []);
+        setCobranzaNotes(syncedCobranza);
+        if (syncedCobranza.length > 0) {
+          await checkAndNotifyAgingNotes(syncedCobranza);
         }
         const { data: notifs, error: notifErr } = await supabase
           .from('seller_payment_notifications')
