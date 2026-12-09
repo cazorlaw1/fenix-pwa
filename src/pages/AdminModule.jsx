@@ -326,6 +326,8 @@ export default function AdminModule() {
   const [stagedPackingRevisions, setStagedPackingRevisions] = useState([]);
   const [stagedInventoryOverrides, setStagedInventoryOverrides] = useState({});
   const [zeroItemsConfirmNote, setZeroItemsConfirmNote] = useState(null);
+  const [deleteCobranzaConfirmNote, setDeleteCobranzaConfirmNote] =
+    useState(null);
   const [isPendingNotifOpen, setIsPendingNotifOpen] = useState(false);
   const pendingNotifRef = useRef(null);
   const [vales, setVales] = useState([]);
@@ -3556,31 +3558,32 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
   };
 
   // --- F. MODIFICACIÓN EN HANDLEDELETENOTECOMPLETE (ELIMINACIÓN MANUAL EN CASCADA) ---
-  const handleDeleteNoteComplete = async (note) => {
-    const confirmText = `ATENCIÓN: ¿Está seguro de ELIMINAR COMPLETAMENTE la Nota de Entrega #${note.transaction_number}? Esto revertirá inventario y borrará respaldos jerárquicos.`;
-    if (!window.confirm(confirmText)) return;
+  const executeDeleteNoteComplete = async (note, restoreInventory = true) => {
     try {
       setLoading(true);
 
-      // 1. Revertir Inventario (aplica a cualquier estado: pendiente, rechazada, aprobada o liquidada)
-      const { data: items, error: itemsErr } = await supabase
-        .from('order_items')
-        .select('product_id, quantity')
-        .eq('order_id', note.id);
-      if (!itemsErr && items) {
-        for (const item of items) {
-          const { data: prodData } = await supabase
-            .from('products')
-            .select('stock_current')
-            .eq('id', item.product_id)
-            .single();
-          if (prodData) {
-            const restoredStock =
-              Number(prodData.stock_current || 0) + Number(item.quantity || 0);
-            await supabase
+      // 1. Revertir Inventario solo si restoreInventory es true
+      if (restoreInventory) {
+        const { data: items, error: itemsErr } = await supabase
+          .from('order_items')
+          .select('product_id, quantity')
+          .eq('order_id', note.id);
+        if (!itemsErr && items) {
+          for (const item of items) {
+            const { data: prodData } = await supabase
               .from('products')
-              .update({ stock_current: restoredStock })
-              .eq('id', item.product_id);
+              .select('stock_current')
+              .eq('id', item.product_id)
+              .single();
+            if (prodData) {
+              const restoredStock =
+                Number(prodData.stock_current || 0) +
+                Number(item.quantity || 0);
+              await supabase
+                .from('products')
+                .update({ stock_current: restoredStock })
+                .eq('id', item.product_id);
+            }
           }
         }
       }
@@ -3610,7 +3613,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
       if (error) throw error;
 
       showToastSuccess(
-        `Nota #${note.transaction_number}, sus respaldos y dependencias fueron eliminados.`
+        restoreInventory
+          ? `Nota #${note.transaction_number}, sus respaldos y dependencias fueron eliminados (inventario restituido).`
+          : `Nota #${note.transaction_number}, sus respaldos y dependencias fueron eliminados (sin restituir inventario).`
       );
       setEditingNoteId(null);
       fetchTabData();
@@ -3622,6 +3627,19 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleDeleteNoteComplete = async (note) => {
+    const confirmText = `ATENCIÓN: ¿Está seguro de ELIMINAR COMPLETAMENTE la Nota de Entrega #${note.transaction_number}? Esto revertirá inventario y borrará respaldos jerárquicos.`;
+    if (!window.confirm(confirmText)) return;
+    await executeDeleteNoteComplete(note, true);
+  };
+
+  const handleConfirmDeleteCobranzaNote = async (restoreInventory) => {
+    if (!deleteCobranzaConfirmNote) return;
+    const note = deleteCobranzaConfirmNote;
+    setDeleteCobranzaConfirmNote(null);
+    await executeDeleteNoteComplete(note, restoreInventory);
   };
 
   const getHistoryRefundAmount = (item) => {
@@ -11295,7 +11313,9 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                                   <Download size={12} /> PDF
                                 </button>
                                 <button
-                                  onClick={() => handleDeleteNoteComplete(note)}
+                                  onClick={() =>
+                                    setDeleteCobranzaConfirmNote(note)
+                                  }
                                   style={{
                                     width: '88px',
                                     padding: '5px 6px',
@@ -11583,7 +11603,7 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                               PDF
                             </button>
                             <button
-                              onClick={() => handleDeleteNoteComplete(note)}
+                              onClick={() => setDeleteCobranzaConfirmNote(note)}
                               className="admin-action-btn-mobile"
                               style={{
                                 padding: '5px 8px',
@@ -21018,6 +21038,132 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
                 }}
               >
                 {loading ? 'Eliminando...' : 'Sí, eliminar nota y solicitud'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteCobranzaConfirmNote && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(0,0,0,0.6)',
+            zIndex: 99998,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+        >
+          <div
+            style={{
+              backgroundColor: '#ffffff',
+              borderRadius: '14px',
+              padding: '22px',
+              maxWidth: '480px',
+              width: '100%',
+              boxShadow: '0 20px 40px rgba(0,0,0,0.3)',
+              border: '2px solid #DC2626',
+              display: 'grid',
+              gap: '14px',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                color: '#991B1B',
+              }}
+            >
+              <AlertTriangle size={24} />
+              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '900' }}>
+                Eliminar Nota de Entrega #
+                {deleteCobranzaConfirmNote.transaction_number}
+              </h3>
+            </div>
+            <p
+              style={{
+                margin: 0,
+                fontSize: '14px',
+                color: '#374151',
+                lineHeight: '1.5',
+              }}
+            >
+              ¿Desea restituir los productos de la Nota de Entrega #
+              {deleteCobranzaConfirmNote.transaction_number} al inventario?
+            </p>
+            <p
+              style={{
+                margin: 0,
+                fontSize: '12px',
+                color: '#6b7280',
+                lineHeight: '1.4',
+              }}
+            >
+              Esta acción eliminará permanentemente la nota, sus respaldos
+              jerárquicos y dependencias.
+            </p>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: '10px',
+                justifyContent: 'flex-end',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setDeleteCobranzaConfirmNote(null)}
+                disabled={loading}
+                style={{
+                  padding: '10px 14px',
+                  borderRadius: '8px',
+                  border: '1px solid #d1d5db',
+                  backgroundColor: '#f9fafb',
+                  color: '#111827',
+                  fontWeight: '700',
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmDeleteCobranzaNote(false)}
+                disabled={loading}
+                style={{
+                  padding: '10px 14px',
+                  borderRadius: '8px',
+                  border: '1px solid #fecaca',
+                  backgroundColor: '#fee2e2',
+                  color: '#991B1B',
+                  fontWeight: '800',
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                }}
+              >
+                No, solo eliminar
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmDeleteCobranzaNote(true)}
+                disabled={loading}
+                style={{
+                  padding: '10px 14px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  backgroundColor: '#DC2626',
+                  color: '#ffffff',
+                  fontWeight: '800',
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                }}
+              >
+                Sí, restituir al inventario
               </button>
             </div>
           </div>
