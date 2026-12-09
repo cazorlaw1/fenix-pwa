@@ -1397,6 +1397,36 @@ export default function AdminModule() {
     }
   };
 
+  const syncOrderItemsDiscountInDB = async (orderId, discountKey) => {
+    if (!orderId) return;
+    try {
+      const pct = getDiscountPercent(discountKey || '53.38');
+      const { data: items, error: fetchErr } = await supabase
+        .from('order_items')
+        .select('id, order_id, product_id, quantity, unit_price_usd')
+        .eq('order_id', orderId);
+      if (fetchErr || !items || items.length === 0) return;
+
+      await Promise.all(
+        items.map((it) => {
+          const unitDisc = Number(it.unit_price_usd || 0) * (1 - pct / 100);
+          const lineTotal = Number(it.quantity || 0) * unitDisc;
+          const q = supabase
+            .from('order_items')
+            .update({
+              discounted_unit_price_usd: unitDisc,
+              total_line_usd: lineTotal,
+            });
+          return it.id
+            ? q.eq('id', it.id)
+            : q.eq('order_id', orderId).eq('product_id', it.product_id);
+        })
+      );
+    } catch (err) {
+      console.warn('Error sincronizando descuento en order_items:', err);
+    }
+  };
+
   const computeAdminNotePreview = (
     totalBaseUsd,
     discountKey,
@@ -1515,6 +1545,7 @@ export default function AdminModule() {
             updated_at: new Date(),
           })
           .eq('id', ord.id);
+        await syncOrderItemsDiscountInDB(ord.id, restoredDiscountKey);
       }
 
       if (record.client_id && Number(record.credit_delta_usd || 0) !== 0) {
@@ -1800,19 +1831,34 @@ export default function AdminModule() {
       const items = note.order_items || [];
       if (items.length === 0) return note;
 
-      const totalBase = items.reduce(
-        (acc, item) =>
-          acc + Number(item.unit_price_usd || 0) * Number(item.quantity || 0),
-        0
-      );
-      const subtotalConDesc = items.reduce((acc, item) => {
-        const lineTotal =
-          item.total_line_usd !== undefined && item.total_line_usd !== null
-            ? Number(item.total_line_usd)
-            : Number(item.quantity || 0) *
-              Number(item.discounted_unit_price_usd || 0);
-        return acc + lineTotal;
-      }, 0);
+      const pct = getDiscountPercent(note.payment_discount || '53.38');
+      let totalBase = 0;
+      let subtotalConDesc = 0;
+
+      items.forEach((item) => {
+        const unitPrice = Number(item.unit_price_usd || 0);
+        const qty = Number(item.quantity || 0);
+        const expectedUnitDisc = unitPrice * (1 - pct / 100);
+        const expectedLineTotal = qty * expectedUnitDisc;
+        totalBase += unitPrice * qty;
+        subtotalConDesc += expectedLineTotal;
+
+        const currentLineTotal = Number(item.total_line_usd || 0);
+        if (Math.abs(expectedLineTotal - currentLineTotal) > 0.01) {
+          const q = supabase
+            .from('order_items')
+            .update({
+              discounted_unit_price_usd: expectedUnitDisc,
+              total_line_usd: expectedLineTotal,
+            });
+          dbUpdates.push(
+            item.id
+              ? q.eq('id', item.id)
+              : q.eq('order_id', note.id).eq('product_id', item.product_id)
+          );
+        }
+      });
+
       const discountAmount = Math.max(0, totalBase - subtotalConDesc);
       const specialDisc = Number(note.special_discount_usd || 0);
       const expectedFinal = Number(
@@ -1913,7 +1959,7 @@ export default function AdminModule() {
         const { data, error } = await supabase
           .from('sales_orders')
           .select(
-            '*, seller:seller_id(id, full_name, email, pct_bombillos, pct_fluidos, sueldo_fijo_usd), client:client_id(name), order_items(quantity, unit_price_usd, discounted_unit_price_usd, total_line_usd)'
+            '*, seller:seller_id(id, full_name, email, pct_bombillos, pct_fluidos, sueldo_fijo_usd), client:client_id(name), order_items(id, product_id, quantity, unit_price_usd, discounted_unit_price_usd, total_line_usd)'
           )
           .in('status', ['pendiente', 'rechazada'])
           .order('created_at', { ascending: false });
@@ -1924,7 +1970,7 @@ export default function AdminModule() {
         const { data, error } = await supabase
           .from('sales_orders')
           .select(
-            '*, seller:seller_id(id, full_name, email, pct_bombillos, pct_fluidos, sueldo_fijo_usd), client:client_id(id, name, credit_balance_usd), order_items(quantity, unit_price_usd, discounted_unit_price_usd, total_line_usd)'
+            '*, seller:seller_id(id, full_name, email, pct_bombillos, pct_fluidos, sueldo_fijo_usd), client:client_id(id, name, credit_balance_usd), order_items(id, product_id, quantity, unit_price_usd, discounted_unit_price_usd, total_line_usd)'
           )
           .in('payment_status', ['pendiente', 'abonada', 'cerrada'])
           .neq('status', 'pendiente')
@@ -4289,6 +4335,10 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           })
           .eq('id', b.order_id);
         if (orderUpdateErr) throw orderUpdateErr;
+        await syncOrderItemsDiscountInDB(
+          b.order_id,
+          b.applied_payment_discount
+        );
       }
 
       if (clientId) {
@@ -5251,6 +5301,10 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
           })
           .eq('id', b.order_id);
         if (noteErr) throw noteErr;
+        await syncOrderItemsDiscountInDB(
+          b.order_id,
+          b.applied_payment_discount
+        );
       }
 
       if (insertedHist?.id && finalBreakdown.some((b) => b.vale_id)) {
@@ -5733,18 +5787,21 @@ ${histItem.capturedHTML || '<p>Factura sin HTML capturado.</p>'}
         .select('*, products(code, description)')
         .eq('order_id', note.id);
       if (itemsErr) throw itemsErr;
-      const mappedItems = (items || []).map((item) => ({
-        product_id: item.product_id,
-        code: item.products?.code || 'S/C',
-        description: item.products?.description || 'Producto',
-        quantity: item.quantity,
-        unit_price_usd: Number(item.unit_price_usd || 0),
-        discounted_unit_price_usd: Number(item.discounted_unit_price_usd || 0),
-        total_line_usd: Number(
-          item.total_line_usd ||
-            item.quantity * Number(item.discounted_unit_price_usd || 0)
-        ),
-      }));
+      const notePct = getDiscountPercent(note.payment_discount || '53.38');
+      const mappedItems = (items || []).map((item) => {
+        const unitPrice = Number(item.unit_price_usd || 0);
+        const expectedDiscUnit = unitPrice * (1 - notePct / 100);
+        const expectedLineTotal = Number(item.quantity || 0) * expectedDiscUnit;
+        return {
+          product_id: item.product_id,
+          code: item.products?.code || 'S/C',
+          description: item.products?.description || 'Producto',
+          quantity: item.quantity,
+          unit_price_usd: unitPrice,
+          discounted_unit_price_usd: expectedDiscUnit,
+          total_line_usd: expectedLineTotal,
+        };
+      });
       setEditingNoteId(note.id);
       setEditNoteClientName(note.client?.name || 'Cliente');
       setEditNoteCategory(note.category || 'bombillos');
